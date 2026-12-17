@@ -16,9 +16,6 @@
 
 **不能做什么（别抱错期待）：**
 - **不能**当成“云端多人共享免费模型反代”。根目录的 Linux 机器人**不转发任何大模型对话**；免费 `aq-gateway-*` 平台模型依赖官方 Windows 桌面端（`127.0.0.1:18530`），在 Linux 上无法原生跑起来。
-- **不包含**点名、校园新闻之类的其他校园功能，只专注厦小智签到与查询。
-- **不自带**任何闭源 VPN 客户端、镜像或账号密钥。
-- **不绕过**任何验证码（CAPTCHA）或二次验证（MFA）。
 
 ---
 
@@ -70,7 +67,7 @@ xiaxiaozhi-autosign-bot/
 │   └── test/
 ├── Dockerfile                  # 仅打包核心 Linux 机器人（node:20-alpine，非 root）
 ├── docker-compose.yml          # 加固版 Docker Compose（不含 VPN）
-├── docker-compose.vpn.yml      # 可选叠加：挂载自建 mysecurelinkrs SOCKS5H 侧车
+├── docker-compose.vpn.yml      # 可选叠加：挂载自建 xmu_secure_link SOCKS5H 侧车
 ├── .env.example                # 完整环境变量模板
 ├── LICENSE                     # GNU AGPL-3.0-only 全文
 └── NOTICE                      # 协议参考致谢与免责声明
@@ -134,10 +131,10 @@ docker compose up -d --build
 
 #### 可选 VPN 叠加版（`docker-compose.vpn.yml`）
 
-如果你需要让服务器通过校园网 SOCKS5H 出口访问 `*.xmu.edu.cn`，仓库提供了 `docker-compose.vpn.yml` 模板，对接你自己从上游 **`mysecurelinkrs`** 构建的侧车镜像（默认镜像名 `local/mysecurelinkrs:latest`，可通过 `SECURELINK_IMAGE` 修改）：
+如果你需要让服务器通过校园网 SOCKS5H 出口访问 `*.xmu.edu.cn`，仓库提供了 `docker-compose.vpn.yml` 模板，对接你自己从上游 **[XMU-MoYu-Club/xmu_secure_link](https://github.com/XMU-MoYu-Club/xmu_secure_link)**（或兼容的 SOCKS5H 代理）构建的侧车镜像（默认镜像名 `local/xmu-secure-link:latest`，可通过 `SECURELINK_IMAGE` 修改）：
 
 ```bash
-# 1. 创建被 gitignore 忽略的 .env.vpn，填入你自建 mysecurelinkrs 镜像所需的 VPN 环境变量
+# 1. 创建被 gitignore 忽略的 .env.vpn，填入你自建 xmu_secure_link 镜像所需的 VPN 环境变量
 # 2. 叠加启动（会自动给机器人注入 XMU_SOCKS5_PROXY=socks5h://securelink:1080）
 docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d --build
 ```
@@ -329,7 +326,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 | `REQUEST_TIMEOUT_MS` | 否 | `15000` | 上游 HTTP 请求超时毫秒数（`1000–120000`） |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`info` 或 `debug` |
 
-> 使用 `docker-compose.vpn.yml` 时，还可额外指定 `SECURELINK_IMAGE`（默认 `local/mysecurelinkrs:latest`），并在 `.env.vpn` 中配置你的 `mysecurelinkrs` 侧车参数。
+> 使用 `docker-compose.vpn.yml` 时，还可额外指定 `SECURELINK_IMAGE`（默认 `local/xmu-secure-link:latest`），并在 `.env.vpn` 中配置你的 `xmu_secure_link` 侧车参数。
 
 ---
 
@@ -450,4 +447,6 @@ npm run smoke -- --sso-cancel
 
 - **开源协议**：本项目依据 **GNU Affero General Public License v3.0 only（`AGPL-3.0-only`）** 发布，完整条款见 [LICENSE](LICENSE)。
 - **协议参考致谢**：厦小智接口路径、RSA-PKCS1 登录加密、HMAC-SHA256 MAC 签名及可选插件 `plugins/local-proxy/` 的 `/api/local/chat/{stream,block}` 与航研路由约定参考了 [Nana7mi0721/xiaxiaozhi](https://github.com/Nana7mi0721/xiaxiaozhi)（MIT 协议），详见 [NOTICE](NOTICE)。
+- **校园 VPN 方案致谢**：可选校园网 SOCKS5H 侧车模板对接 [XMU-MoYu-Club/xmu_secure_link](https://github.com/XMU-MoYu-Club/xmu_secure_link)（GPL-3.0，基于 [XMU-MoYu-Club/MySecureLink](https://github.com/XMU-MoYu-Club/MySecureLink) 的 SecureLink 协议研究与实现），感谢两位上游项目的开源贡献。
+- **QQ 协议接入致谢**：OneBot v11 WebSocket 适配基于 [NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ)。
 - **免责声明**：本项目仅供个人学习、研究与自用，请遵守相关平台服务条款与校园管理规定。因不当配置（例如泄露 `XXZ_MASTER_KEY`、公开暴露 OneBot 反向 WS 端口或违规共享单用户本地代理）造成的任何损失或风险，由使用者自行承担。

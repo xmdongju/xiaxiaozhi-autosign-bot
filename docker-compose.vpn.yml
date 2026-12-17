@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Optional overlay for routing ONLY *.xmu.edu.cn / xmu.edu.cn (e.g. SSO) through
-# a local SOCKS5H sidecar VPN container (e.g. built from upstream mysecurelinkrs).
+# a local SOCKS5H sidecar VPN container (e.g. built from XMU-MoYu-Club/xmu_secure_link).
 # All other hosts (including fxz.cmfj-ai.com and ai.soho.komect.com) stay direct.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d
 #
 # NOTE: No closed-source VPN binaries, images, or credentials are bundled in this
-# repository. Build or supply your own mysecurelinkrs-compatible SOCKS5H image
+# repository. Build or supply your own xmu_secure_link-compatible SOCKS5H image
 # and configure its credentials in a gitignored .env.vpn file.
 
 services:
@@ -21,13 +21,13 @@ services:
       - vpn_internal
 
   securelink:
-    # Replace with your locally built mysecurelinkrs image (SOCKS5H listener on :1080)
-    image: ${SECURELINK_IMAGE:-local/mysecurelinkrs:latest}
+    # Replace with your locally built xmu_secure_link image (SOCKS5H listener on :1080)
+    image: ${SECURELINK_IMAGE:-local/xmu-secure-link:latest}
     container_name: xiaxiaozhi-securelink
     restart: unless-stopped
     env_file:
       - .env.vpn
-    # Provide only the minimal env/flags required by your mysecurelinkrs build, e.g.:
+    # Provide only the minimal env/flags required by your xmu_secure_link build, e.g.:
     #   VPN_HOST=vpn.example.invalid
     #   SOCKS5_LISTEN=0.0.0.0:1080
     cap_drop:
