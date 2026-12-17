@@ -1,0 +1,24 @@
+xiaxiaozhi-autosign-bot
+Copyright (C) 2026 xiaxiaozhi-autosign-bot contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 only (AGPL-3.0-only). See the LICENSE file for
+the full text.
+
+Third-Party Protocol Reference Attribution:
+- Nana7mi0721/xiaxiaozhi (MIT License)
+  Referenced for understanding XiaXiaoZhi HTTPS API endpoints, RSA-PKCS1 login
+  encryption parameters, and HMAC-SHA256 MAC request signing conventions.
+  This repository is a clean-room, standalone Node.js implementation. The core
+  Linux bot has a strictly narrower scope (daily check-in and quota queries
+  only; no OpenAI dialogue proxy), while the optional standalone
+  `plugins/local-proxy/` addon provides a strictly single-user local proxy
+  also referencing Nana7mi0721/xiaxiaozhi (MIT) for `/api/local/chat/{stream,block}`
+  and Hangyan routing conventions.
+
+Unofficial Project Disclaimer:
+This project is an independent, unofficial community tool. It is NOT affiliated
+with, endorsed by, sponsored by, or officially connected with Xiamen University
+(XMU), Fujian China Mobile, XiaXiaoZhi (fxz.cmfj-ai.com), or Hangyan. Use at
+your own risk and in compliance with applicable service terms and campus rules.

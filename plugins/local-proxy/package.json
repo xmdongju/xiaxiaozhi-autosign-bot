@@ -1,0 +1,16 @@
+{
+  "name": "xiaxiaozhi-local-proxy",
+  "version": "0.1.0",
+  "description": "Optional standalone, single-user local OpenAI-compatible proxy for XiaXiaoZhi (local Windows 18530 backend and/or direct Hangyan gateway).",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "check": "node --check src/config.mjs && node --check src/adapter.mjs && node --check src/server.mjs && node --check src/index.mjs && node --check test/proxy.test.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Bare-metal Linux systemd service unit example (requires Node.js >= 20).
+#
+# Install example:
+#   sudo useradd --system --home-dir /opt/xiaxiaozhi-autosign-bot --shell /usr/sbin/nologin xxzbot
+#   sudo mkdir -p /opt/xiaxiaozhi-autosign-bot/data
+#   sudo chown -R xxzbot:xxzbot /opt/xiaxiaozhi-autosign-bot
+#   sudo cp deploy/linux/xiaxiaozhi-autosign-bot.service /etc/systemd/system/
+#   sudo chmod 600 /opt/xiaxiaozhi-autosign-bot/.env
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now xiaxiaozhi-autosign-bot
+
+[Unit]
+Description=XiaXiaoZhi Auto-Sign OneBot v11 Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xxzbot
+Group=xxzbot
+WorkingDirectory=/opt/xiaxiaozhi-autosign-bot
+EnvironmentFile=/opt/xiaxiaozhi-autosign-bot/.env
+ExecStart=/usr/bin/node /opt/xiaxiaozhi-autosign-bot/src/index.mjs
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/xiaxiaozhi-autosign-bot/data
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=192M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

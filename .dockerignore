@@ -1,0 +1,13 @@
+.git
+.gitignore
+node_modules
+data
+.env
+.env.*
+.privacy-denylist
+test
+deploy
+plugins
+README.md
+docker-compose*.yml
+*.log

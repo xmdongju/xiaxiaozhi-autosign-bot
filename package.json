@@ -1,0 +1,25 @@
+{
+  "name": "xiaxiaozhi-autosign-bot",
+  "version": "0.1.0",
+  "description": "Standalone OneBot v11 (NapCat) bot for XiaXiaoZhi (fxz.cmfj-ai.com) daily check-in and quota queries, with optional SOCKS5H proxy for XMU SSO.",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "private": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xmdongju/xiaxiaozhi-autosign-bot.git"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test",
+    "check": "node -e \"import('node:fs').then(async fs=>{const {execFileSync}=await import('node:child_process');const {join}=await import('node:path');for(const dir of ['src','scripts','test']){if(!fs.existsSync(dir))continue;for(const entry of fs.readdirSync(dir,{recursive:true})){const p=join(dir,String(entry));if(p.endsWith('.mjs')){execFileSync(process.execPath,['--check',p],{stdio:'inherit'});}}}})\"",
+    "privacy-check": "node scripts/check-privacy.mjs",
+    "smoke": "node scripts/smoke-step0.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
