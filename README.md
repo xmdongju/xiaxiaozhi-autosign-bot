@@ -25,7 +25,7 @@
 - **凭证本地加密存放**：所有会话和可选的 CAS 凭据都放进 `accounts.enc.json`，用 `AES-256-GCM` 加密、权限 `0600` 原子写入；明文手机号**绝不落盘**。
 - **极轻、零编译**：运行时只依赖一个纯 JS 包 `ws`，不用装 Rust/Python/C++ 编译工具链，Docker 容器内存上限 `128m` 就够跑。
 - **NapCat 双模式直连**：正向 WebSocket（`forward`）和反向 WebSocket（`reverse`）都支持，带 `Authorization: Bearer` 常量时间校验、心跳保活和断线指数退避重连。
-- **可选校园网 SOCKS5H 分流**：配置 `XMU_SOCKS5_PROXY` 后，**只有** `*.xmu.edu.cn` / `xmu.edu.cn` 会走代理（代理挂了直接报错，绝不偷跑直连）；`fxz.cmfj-ai.com` 和 `ai.soho.komect.com` 永远公网直连。
+- **可选校园网 SOCKS5H 分流**：配置 `XMU_SOCKS5_PROXY` 后，校园网主机——`*.xmu.edu.cn` / `xmu.edu.cn`（统一身份认证）与厦小智上游 `fxz.cmfj-ai.com`——会走代理（代理挂了直接报错，绝不偷跑直连）；`ai.soho.komect.com` 等其余域名永远公网直连。
 - **插件彻底解耦**：`plugins/local-proxy/` 零第三方依赖、不导入根目录任何代码，想用就单独启动，不用就完全当它不存在。
 
 ---
@@ -43,7 +43,7 @@ xiaxiaozhi-autosign-bot/
 │   ├── commands.mjs            # /xxz 命令路由（私聊/群聊分离、隐私保护）
 │   ├── crypto-store.mjs        # AES-256-GCM 加密账本 + 30 天脱敏签到日志
 │   ├── redact.mjs              # 日志与错误消息脱敏器
-│   ├── proxy-agent.mjs         # 纯 JS socks5h:// 代理（仅分流 xmu.edu.cn）
+│   ├── proxy-agent.mjs         # 纯 JS socks5h:// 代理（分流 xmu.edu.cn 与厦小智上游）
 │   ├── scheduler.mjs           # Asia/Shanghai 每日定时器 + CAS 提前静默续期
 │   └── xiaxiaozhi/             # 厦小智与厦大 CAS 协议层
 │       ├── constants.mjs       # 接口路径、公钥与常量
@@ -83,9 +83,17 @@ xiaxiaozhi-autosign-bot/
 1. **一台能上网的 Linux 主机**，装好 **Docker + Docker Compose**（推荐），或者 **Node.js `>= 20`**（裸机部署）。
 2. **一个已经跑起来的 NapCat（OneBot v11）**，用来收发 QQ 消息。
 3. **什么时候需要校园网 VPN / SOCKS5，什么时候不需要？**
-   - **`fxz.cmfj-ai.com`（厦小智）和 `ai.soho.komect.com`（航研）**：公网直接能连，**不需要**校园网代理。日常签到、查余额、发短信、拉微信二维码、领 SSO 回调都是直连的。
+   - **`ai.soho.komect.com`（航研）**：公网直接能连，**不需要**校园网代理。**`fxz.cmfj-ai.com`（厦小智）**：默认公网直连即可，但上游对来源 IP 有白名单，部分云服务器/非福建 IP 会拿到 `403`，此时配置 `XMU_SOCKS5_PROXY` 走校园网即可（分流见下表）。
    - **只用 `/xxz sso` 浏览器登录**：登录跳转是在**用户自己的浏览器**里完成的，服务器通常也不需要校园网代理（用户自己在手机/电脑上能打开 `ids.xmu.edu.cn` 就行）。
    - **用 `/xxz login <学工号> <密码>`（或需要服务器自动静默续期）**：服务器本身会去访问 `ids.xmu.edu.cn`。如果你的服务器在公网直接能打开 `ids.xmu.edu.cn` 登录页，也不用配；**如果服务器被校园网策略拦住或你想统一走校内出口**，再配 `XMU_SOCKS5_PROXY` 或使用 `docker-compose.vpn.yml`。
+
+配置 `XMU_SOCKS5_PROXY` 后，机器人按下表对目标域名分流（代理不可达时直接报错，绝不偷跑直连）：
+
+| 目标域名 | 是否走校园网隧道 | 原因 |
+| --- | --- | --- |
+| `*.xmu.edu.cn` / `xmu.edu.cn` | ✅ 走代理 | 统一身份认证（SSO/CAS）通常仅校园网可达 |
+| `fxz.cmfj-ai.com`（厦小智上游） | ✅ 走代理 | 上游 nginx 按源 IP 白名单放行，非校园 IP 访问 `/fee-meter-service/*`、`/uni-interface-service/*` 会返回静态 `403` |
+| `ai.soho.komect.com`（航研）及其他域名 | ❌ 直连 | 公网可达，无需校园网 |
 
 > **重要提醒（部署前先测一下 `/fee-meter-service/` 连通性）**  
 > 部分云服务器或非福建地区的 IP 访问 `https://fxz.cmfj-ai.com/fee-meter-service/*` 时，会被上游 nginx 直接拦截并返回静态 **`HTTP 403`** 页面（同时 `/uni-interface-service/*` 的登录、微信二维码和绑定可能仍然正常，导致出现“**能登录绑定成功，但查余额和签到报 403**”的现象）。  
@@ -94,7 +102,7 @@ xiaxiaozhi-autosign-bot/
 > curl -s -o /dev/null -w "%{http_code}\n" https://fxz.cmfj-ai.com/fee-meter-service/assistant/activity/power/config
 > ```
 > - 返回 **`401`**：网络可达、未被拦截（未携带凭据的正常鉴权提示），**可以正常部署使用**。
-> - 返回 **`403`**：当前出口 IP 被上游拦截。请改部署在允许访问的本地主机、校园网或福建地区节点，或联系平台管理员处理。
+> - 返回 **`403`**：当前出口 IP 被上游拦截。请改部署在允许访问的本地主机、校园网或福建地区节点；**或配置 `XMU_SOCKS5_PROXY`（或使用 `docker-compose.vpn.yml`）走校园网**——本仓库会把 `fxz.cmfj-ai.com` 也送进 SOCKS5H 隧道。
 
 ### 4.2 准备 `.env` 配置文件
 
@@ -140,7 +148,7 @@ docker compose up -d --build
 
 #### 可选 VPN 叠加版（`docker-compose.vpn.yml`）
 
-如果你需要让服务器通过校园网 SOCKS5H 出口访问 `*.xmu.edu.cn`，仓库提供了 `docker-compose.vpn.yml` 模板，对接你自己从上游 **[XMU-MoYu-Club/xmu_secure_link](https://github.com/XMU-MoYu-Club/xmu_secure_link)**（或兼容的 SOCKS5H 代理）构建的侧车镜像（默认镜像名 `local/xmu-secure-link:latest`，可通过 `SECURELINK_IMAGE` 修改）：
+如果你需要让服务器通过 SOCKS5H 出口访问校园网（`*.xmu.edu.cn` 统一身份认证与 `fxz.cmfj-ai.com` 厦小智），仓库提供了 `docker-compose.vpn.yml` 模板，对接你自己从上游 **[XMU-MoYu-Club/xmu_secure_link](https://github.com/XMU-MoYu-Club/xmu_secure_link)**（或兼容的 SOCKS5H 代理）构建的侧车镜像（默认镜像名 `local/xmu-secure-link:latest`，可通过 `SECURELINK_IMAGE` 修改）：
 
 ```bash
 # 1. 创建被 gitignore 忽略的 .env.vpn，填入你自建 xmu_secure_link 镜像所需的 VPN 环境变量
@@ -148,7 +156,7 @@ docker compose up -d --build
 docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d --build
 ```
 
-侧车通过内部网络 `vpn_internal` 对外不暴露端口，机器人只把 `*.xmu.edu.cn` / `xmu.edu.cn` 送进去，其余域名依旧直连。
+侧车通过内部网络 `vpn_internal` 对外不暴露端口，机器人把校园网主机——`*.xmu.edu.cn` / `xmu.edu.cn` 与 `fxz.cmfj-ai.com`——送进去，其余域名依旧直连。注意：侧车自身的域名白名单（如 `xmu_secure_link` 的 `XMU_VPN_DOMAINS`）也要包含 `fxz.cmfj-ai.com`，否则隧道不会代为转发。
 
 ### 4.4 方式二：Linux 裸机 + systemd 部署
 
@@ -321,7 +329,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 | `XXZ_TENANT_ID` | 否 | `10` | 默认企业租户 ID（`10` 为厦门大学） |
 | `XXZ_NETWORK_PROFILE` | 否 | `school` | 请求头 `X-FXZ-Network-Profile` 标识 |
 | `XXZ_MAC_MODE` | 否 | `auto` | MAC 签名路径模式：`auto`（遇到 `401` 按服务前缀自动切换尝试）、`full` 或 `stripped` |
-| `XMU_SOCKS5_PROXY` | 否 | 空 | 可选 `socks5h://host:port`（不允许内嵌账密）；**严格只路由 `*.xmu.edu.cn` / `xmu.edu.cn`**，不可达时直接失败 |
+| `XMU_SOCKS5_PROXY` | 否 | 空 | 可选 `socks5h://host:port`（不允许内嵌账密）；路由校园网主机——`*.xmu.edu.cn` / `xmu.edu.cn` 与厦小智上游 `fxz.cmfj-ai.com`——其余域名直连，代理不可达时直接失败 |
 | `CAS_REAUTH_LEAD_SEC` | 否 | `600` | 提前多少秒用加密 CAS 凭据静默续期即将过期的账号（`0–86400`，默认 10 分钟） |
 | `CAS_ALLOW_KICKOUT` | 否 | `true` | CAS 登录或续期（含提前与重试）遇到单点登录“踢掉旧会话”提示时是否自动确认（`false`/`0` 关闭） |
 | `HEALTH_PORT` | 否 | `0` | 回环健康检查 `/health` 端口（`0` 关闭；仅监听 `127.0.0.1`；`Dockerfile` 与 `docker-compose.yml` 默认设 `8080`） |
@@ -381,7 +389,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 | 非移动号码短信受限码（`40109` / `104102`） | **已实测通过** | 已映射到友好提示并引导转微信扫码 |
 | 企业 SSO（`tenantId=10`）完整认证链路 | **已实测通过** | 已实测会话创建、`CLOUD_HTTPS` 回调（无需开放本地 `18530` 或公网 webhook）、`ids.xmu.edu.cn` 常规金智登录页（含隐藏 `dynamicCode`）、OAuth 2.0 授权自动同意、`callback/xmu`、`/relay-resume` 与 `NEED_PHONE` |
 | 微信扫码绑定（`/qr` `SCHOOL`/`xia`、`/status`、`POST /bind-qr`） | **已实测通过** | 上游虽标注 `image/png`，实际返回约 123 KB JPEG（已自动识别）；`POST /bind-qr` 成功返回全部 5 项凭据字段并已静态加密落盘 |
-| `/fee-meter-service/*`（配置、资格、余额、`gifts/receive` 签到）及 `tenantId="0"` 是否需经 `tenant/change` 切到 `"10"` | **待在允许访问的 IP 节点完成端到端实测** | 云服务器测试 IP 命中上游静态 `403`；本地/福建 IP 无凭据裸请求已确认返回正常 JSON `401`；协议与 MAC 签名已与官方 `1.6.17` 逐字节核对并通过单元测试 |
+| `/fee-meter-service/*`（配置、资格、余额、`gifts/receive` 签到） | **✅ 已由校园网路由解决并端到端验证（北京服务器）** | 上游 nginx 对非校园 IP 返回静态 `403`；配置 `XMU_SOCKS5_PROXY` 后 `fxz.cmfj-ai.com` 也走 SOCKS5H 隧道，签到、查余额等已正常，不再依赖出口 IP 在上游白名单内（见 4.1/4.3）；协议与 MAC 签名已与官方 `1.6.17` 逐字节核对并通过全部单元测试 |
 | 可选独立插件 `plugins/local-proxy/`（`127.0.0.1:18540`，`local`/`hangyan`/`auto`） | **单测通过（Mock 上游）；`local` 模式待本机 Windows v1.6.17 实机复核** | 零外部依赖，与核心 Linux Docker 镜像完全隔离 |
 
 你可以随时用仓库内置的独立探针脚本 `scripts/smoke-step0.mjs`（`npm run smoke`）做安全自测——手机号、验证码和 `completion` 只接受环境变量，禁止传命令行参数：
@@ -443,7 +451,7 @@ npm run smoke -- --sso-cancel
 - **卸载**：Docker 版执行 `docker compose down` 后删除项目目录和 `./data`；systemd 版执行 `sudo systemctl disable --now xiaxiaozhi-autosign-bot`，删除 `/etc/systemd/system/xiaxiaozhi-autosign-bot.service` 和 `/opt/xiaxiaozhi-autosign-bot` 即可。
 
 **Q9：登录和微信扫码绑定都成功了，但发 `/xxz` 查余额或 `/xxz sign` 签到却报 `HTTP 403`？**  
-这通常不是密码、MAC 签名或配置问题，而是上游 nginx 对 `/fee-meter-service/*` 启用了源 IP 访问限制（部分云服务器或非福建地区 IP 会收到静态 `403` 页面，而 `/uni-interface-service/*` 登录接口仍放行）。在部署机器上运行第 4.1 节的 `curl` 预检命令：若返回 `403`，请将机器人部署到允许访问的本地主机、校园网或福建地区节点，或联系平台管理员；返回 `401` 才说明网络连通正常。
+这通常不是密码、MAC 签名或配置问题，而是上游 nginx 对 `/fee-meter-service/*` 启用了源 IP 访问限制（部分云服务器或非福建地区 IP 会收到静态 `403` 页面，而 `/uni-interface-service/*` 登录接口仍放行）。在部署机器上运行第 4.1 节的 `curl` 预检命令：若返回 `403`，可将机器人部署到允许访问的本地主机、校园网或福建地区节点；**更简单的办法是配置 `XMU_SOCKS5_PROXY`（或用 `docker-compose.vpn.yml`）走校园网——机器人会把 `fxz.cmfj-ai.com` 也送进 SOCKS5H 隧道**；返回 `401` 才说明网络连通正常。
 
 ---
 

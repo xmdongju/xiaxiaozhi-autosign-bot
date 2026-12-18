@@ -7,8 +7,9 @@
  *   prefix + UTF-8 password, 16-char random IV, PKCS#7 padding, base64).
  * - Strict per-origin + path + Secure cookie jar: the CAS TGC cookie is sent ONLY to
  *   https://ids.xmu.edu.cn and __Secure-fxz_enterprise_* cookies ONLY to fxz.cmfj-ai.com.
- * - Routes *.xmu.edu.cn through requestWithProxy (XMU_SOCKS5_PROXY when configured);
- *   keeps fxz.cmfj-ai.com direct. Never connects to 127.0.0.1:18530 relay target.
+ * - Routes campus-network hosts through requestWithProxy (XMU_SOCKS5_PROXY when
+ *   configured): *.xmu.edu.cn and the fxz.cmfj-ai.com upstream both traverse the
+ *   proxy; other hosts stay direct. Never connects to 127.0.0.1:18530 relay target.
  * - Detects CAPTCHA/MFA challenges and returns CAPTCHA_REQUIRED without attempting to
  *   solve or bypass them.
  */

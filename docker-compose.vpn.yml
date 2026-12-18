@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Optional overlay for routing ONLY *.xmu.edu.cn / xmu.edu.cn (e.g. SSO) through
-# a local SOCKS5H sidecar VPN container (e.g. built from XMU-MoYu-Club/xmu_secure_link).
-# All other hosts (including fxz.cmfj-ai.com and ai.soho.komect.com) stay direct.
+# Optional overlay for routing campus-network hosts — *.xmu.edu.cn / xmu.edu.cn
+# (e.g. SSO) and the XiaXiaoZhi upstream fxz.cmfj-ai.com — through a local SOCKS5H
+# sidecar VPN container (e.g. built from XMU-MoYu-Club/xmu_secure_link).
+# All other hosts (e.g. ai.soho.komect.com) stay direct.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d

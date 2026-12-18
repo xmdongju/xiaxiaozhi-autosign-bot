@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Minimal pure-JS RFC 1928 socks5h:// HTTPS transport strictly scoped to xmu.edu.cn.
+// Minimal pure-JS RFC 1928 socks5h:// HTTPS transport scoped to campus-network
+// hosts: xmu.edu.cn (SSO/CAS) plus the XiaXiaoZhi cloud upstream.
 
 import https from "node:https";
 import net from "node:net";
@@ -7,15 +8,35 @@ import tls from "node:tls";
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
+// Hosts that are NOT *.xmu.edu.cn yet still require the campus network: the
+// XiaXiaoZhi cloud upstream fxz.cmfj-ai.com, whose nginx source-IP allowlist
+// answers non-campus clients with a static HTTP 403 on /fee-meter-service/* and
+// /uni-interface-service/*. Keep aligned with the default XXZ_BASE_URL host and
+// with the securelink sidecar's own domain allowlist (e.g. XMU_VPN_DOMAINS).
+const CAMPUS_ONLY_UPSTREAM_HOSTS = new Set(["fxz.cmfj-ai.com"]);
+
+function normalizeHostname(hostname) {
+  return String(hostname ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "");
+}
+
 /**
  * Return true only for xmu.edu.cn and its subdomains.
  */
 export function isXmuCampusHost(hostname) {
-  const host = String(hostname ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/\.+$/, "");
+  const host = normalizeHostname(hostname);
   return host === "xmu.edu.cn" || host.endsWith(".xmu.edu.cn");
+}
+
+/**
+ * Return true for hosts that must traverse the campus VPN: xmu.edu.cn (SSO/CAS)
+ * and campus-allowlisted upstreams such as the XiaXiaoZhi cloud.
+ */
+export function needsCampusNetwork(hostname) {
+  const host = normalizeHostname(hostname);
+  return isXmuCampusHost(host) || CAMPUS_ONLY_UPSTREAM_HOSTS.has(host);
 }
 
 /**
@@ -50,7 +71,7 @@ export function shouldUseSocks5(url, socks5Proxy) {
   if (!socks5Proxy) return false;
   try {
     const parsed = url instanceof URL ? url : new URL(String(url));
-    return isXmuCampusHost(parsed.hostname);
+    return needsCampusNetwork(parsed.hostname);
   } catch {
     return false;
   }
@@ -186,7 +207,8 @@ function normalizeHeadersObject(headers) {
 }
 
 /**
- * Execute an HTTP(S) request, routing ONLY *.xmu.edu.cn through socks5hProxy when configured.
+ * Execute an HTTP(S) request, routing campus-network hosts (xmu.edu.cn and the
+ * XiaXiaoZhi upstream) through socks5hProxy when configured.
  * All other hosts go direct via fetchImpl.
  */
 export async function requestWithProxy(

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { loadConfig } from "../src/config.mjs";
-import { isXmuCampusHost, parseSocks5ProxyUrl, requestWithProxy, shouldUseSocks5 } from "../src/proxy-agent.mjs";
+import { isXmuCampusHost, needsCampusNetwork, parseSocks5ProxyUrl, requestWithProxy, shouldUseSocks5 } from "../src/proxy-agent.mjs";
 import { createLogger, maskQq, redactText } from "../src/redact.mjs";
 
 describe("redact & maskQq", () => {
@@ -94,7 +94,8 @@ describe("config & proxy routing", () => {
     assert.throws(() => loadConfig({ XXZ_MASTER_KEY: validKey, ONEBOT_MODE: "invalid" }));
   });
 
-  it("routes only xmu.edu.cn hosts through socks5h proxy and fails closed", async () => {
+  it("routes campus-network hosts (xmu.edu.cn + XiaXiaoZhi upstream) through socks5h proxy and fails closed", async () => {
+    // The narrow xmu.edu.cn predicate is unchanged.
     assert.equal(isXmuCampusHost("xmu.edu.cn"), true);
     assert.equal(isXmuCampusHost("ids.xmu.edu.cn"), true);
     assert.equal(isXmuCampusHost("IDS.XMU.EDU.CN."), true);
@@ -102,15 +103,24 @@ describe("config & proxy routing", () => {
     assert.equal(isXmuCampusHost("fxz.cmfj-ai.com"), false);
     assert.equal(isXmuCampusHost("ai.soho.komect.com"), false);
 
+    // The campus-network routing predicate also covers the XiaXiaoZhi upstream.
+    assert.equal(needsCampusNetwork("ids.xmu.edu.cn"), true);
+    assert.equal(needsCampusNetwork("fxz.cmfj-ai.com"), true);
+    assert.equal(needsCampusNetwork("FXZ.CMFJ-AI.COM."), true);
+    assert.equal(needsCampusNetwork("ai.soho.komect.com"), false);
+    assert.equal(needsCampusNetwork("notxmu.edu.cn"), false);
+
     const proxy = "socks5h://127.0.0.1:1";
     assert.equal(shouldUseSocks5("https://ids.xmu.edu.cn/authserver/login", proxy), true);
-    assert.equal(shouldUseSocks5("https://fxz.cmfj-ai.com/test", proxy), false);
+    assert.equal(shouldUseSocks5("https://fxz.cmfj-ai.com/test", proxy), true);
+    assert.equal(shouldUseSocks5("https://ai.soho.komect.com/test", proxy), false);
     assert.equal(shouldUseSocks5("https://ids.xmu.edu.cn/test", null), false);
     assert.deepEqual(parseSocks5ProxyUrl("socks5h://securelink:1080"), { host: "securelink", port: 1080 });
 
+    // Non-campus hosts still go direct via fetchImpl.
     let directCalled = false;
     await requestWithProxy(
-      "https://fxz.cmfj-ai.com/ping",
+      "https://ai.soho.komect.com/ping",
       {},
       {
         socks5Proxy: proxy,
@@ -122,10 +132,20 @@ describe("config & proxy routing", () => {
     );
     assert.equal(directCalled, true);
 
+    // Campus hosts attempt the SOCKS5 tunnel (unreachable proxy 127.0.0.1:1 -> SOCKS5 error).
     await assert.rejects(
       () =>
         requestWithProxy(
           "https://ids.xmu.edu.cn/authserver/login",
+          {},
+          { socks5Proxy: proxy, timeoutMs: 800 },
+        ),
+      /SOCKS5/i,
+    );
+    await assert.rejects(
+      () =>
+        requestWithProxy(
+          "https://fxz.cmfj-ai.com/ping",
           {},
           { socks5Proxy: proxy, timeoutMs: 800 },
         ),
