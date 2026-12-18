@@ -76,6 +76,40 @@ function pickString(raw, names) {
   return value === undefined || value === null ? "" : String(value).trim();
 }
 
+const ACCESS_TOKEN_KEYS = ["accessToken", "access_token", "access", "token"];
+const MAC_KEY_KEYS = ["macKey", "mac_key", "signKey"];
+const ABS_EXPIRY_KEYS = ["expiresAt", "expireAt", "expireTime", "expiration", "expiredAt", "expires"];
+const REL_EXPIRY_KEYS = ["expiresIn", "expires_in"];
+const ATTEMPT_OR_SCENE_KEYS = ["attemptId", "attempt_id", "scene"];
+
+function pickFromObject(obj, names) {
+  if (!isObject(obj)) return null;
+  const byNorm = new Map();
+  for (const [k, v] of Object.entries(obj)) byNorm.set(normalizeKey(k), { key: k, value: v });
+  for (const name of names) {
+    const hit = byNorm.get(normalizeKey(name));
+    if (hit && hit.value !== undefined && hit.value !== null && hit.value !== "") return hit;
+  }
+  return null;
+}
+
+function pickFromSources(sources, names) {
+  for (const src of sources) {
+    const hit = pickFromObject(src.obj, names);
+    if (hit) return { source: src.name, ...hit };
+  }
+  return null;
+}
+
+function pickStringFromSources(sources, names) {
+  const hit = pickFromSources(sources, names);
+  return hit ? String(hit.value).trim() : "";
+}
+
+function hasAttemptOrScene(obj) {
+  return Boolean(pickFromObject(obj, ATTEMPT_OR_SCENE_KEYS));
+}
+
 function normalizeExpiryIso(value) {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -83,6 +117,7 @@ function normalizeExpiryIso(value) {
     return new Date(ms).toISOString();
   }
   const text = String(value).trim();
+  if (!text) return undefined;
   if (/^\d+(\.\d+)?$/.test(text)) {
     const n = Number(text);
     if (Number.isFinite(n) && n > 0) {
@@ -90,14 +125,30 @@ function normalizeExpiryIso(value) {
       return new Date(ms).toISOString();
     }
   }
-  const parsed = Date.parse(text);
+  // Parse naive datetimes without an explicit timezone offset as Asia/Shanghai (+08:00).
+  let candidate = text;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?$/.test(text)) {
+    candidate = `${text.replace(" ", "T")}+08:00`;
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    candidate = `${text}T00:00:00+08:00`;
+  }
+  const parsed = Date.parse(candidate);
   return Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : undefined;
 }
 
-function extractTenantId(raw, fallbackTenantId) {
-  const direct = pickString(raw, ["loginTenantId", "tenantId", "curTenantId"]);
+function normalizeRelativeExpiryIso(value, nowMs) {
+  if (value === undefined || value === null || value === "") return undefined;
+  const n = typeof value === "number" ? value : Number(String(value).trim());
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  return new Date(baseMs + Math.round(n * 1000)).toISOString();
+}
+
+function extractTenantId(sources, fallbackTenantId) {
+  const direct = pickStringFromSources(sources, ["loginTenantId", "tenantId", "curTenantId"]);
   if (direct) return direct;
-  const list = pickField(raw, ["tenantList", "tenants", "tenant_list"]);
+  const listHit = pickFromSources(sources, ["tenantList", "tenants", "tenant_list"]);
+  const list = listHit?.value;
   if (Array.isArray(list) && list.length) {
     const match = list.find((item) => item?.isDefault === true || item?.current === true) ?? list[0];
     if (match?.tenantId !== undefined && match?.tenantId !== null) {
@@ -107,26 +158,107 @@ function extractTenantId(raw, fallbackTenantId) {
   return String(fallbackTenantId ?? DEFAULT_TENANT_ID).trim() || DEFAULT_TENANT_ID;
 }
 
-function extractAccount(raw, fallbackTenantId, fallbackPhoneCipher = "") {
+function locateCredentialObject(raw) {
+  const nested = [];
+  for (const key of NESTED_LOGIN_KEYS) {
+    if (isObject(raw[key])) {
+      nested.push({ name: key, obj: raw[key] });
+      for (const subKey of NESTED_LOGIN_KEYS) {
+        if (isObject(raw[key][subKey])) {
+          nested.push({ name: `${key}.${subKey}`, obj: raw[key][subKey] });
+        }
+      }
+    }
+  }
+  for (const entry of nested) {
+    if (pickFromObject(entry.obj, ACCESS_TOKEN_KEYS) && pickFromObject(entry.obj, MAC_KEY_KEYS)) {
+      return { credObj: entry.obj, credSource: entry.name, nested };
+    }
+  }
+  if (pickFromObject(raw, ACCESS_TOKEN_KEYS) && pickFromObject(raw, MAC_KEY_KEYS)) {
+    return { credObj: raw, credSource: "raw", nested };
+  }
+  return { credObj: null, credSource: "mixed", nested };
+}
+
+function collectExpiryKeyNames(sources) {
+  const seen = new Set();
+  const out = [];
+  for (const src of sources) {
+    if (!isObject(src.obj)) continue;
+    for (const key of Object.keys(src.obj)) {
+      if (!/expir/i.test(key)) continue;
+      const safeKey = String(key).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40);
+      if (!safeKey) continue;
+      const label = `${src.name}.${safeKey}`;
+      if (!seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+        if (out.length >= 20) return out;
+      }
+    }
+  }
+  return out;
+}
+
+function extractAccount(raw, fallbackTenantId, fallbackPhoneCipher = "", { nowMs = Date.now(), logger = null } = {}) {
   if (!isObject(raw)) return null;
-  const accessToken = pickString(raw, ["accessToken", "access_token", "access", "token"]);
-  const macKey = pickString(raw, ["macKey", "mac_key", "signKey"]);
+  const { credObj, credSource, nested } = locateCredentialObject(raw);
+  const sources = [];
+  if (credObj && credObj !== raw) sources.push({ name: credSource, obj: credObj });
+  for (const entry of nested) {
+    if (entry.obj !== credObj) sources.push(entry);
+  }
+  sources.push({ name: "raw", obj: raw });
+
+  const accessToken = pickStringFromSources(sources, ACCESS_TOKEN_KEYS);
+  const macKey = pickStringFromSources(sources, MAC_KEY_KEYS);
   if (!accessToken || !macKey) return null;
+
   const account = {
     accessToken,
     macKey,
-    tenantId: extractTenantId(raw, fallbackTenantId),
+    tenantId: extractTenantId(sources, fallbackTenantId),
   };
-  const refreshToken = pickString(raw, ["refreshToken", "refresh_token", "refresh"]);
+  const refreshToken = pickStringFromSources(sources, ["refreshToken", "refresh_token", "refresh"]);
   if (refreshToken) account.refreshToken = refreshToken;
-  const expiresAt = normalizeExpiryIso(
-    pickField(raw, ["expiresAt", "expireAt", "expiration", "expiredAt", "expires"]),
-  );
+
+  // Never inherit expiry fields from an object carrying attemptId or scene (outer attempt TTL is ~60s).
+  let expiresAt;
+  let expirySource = "none";
+  for (const src of sources) {
+    if (hasAttemptOrScene(src.obj)) continue;
+    const absHit = pickFromObject(src.obj, ABS_EXPIRY_KEYS);
+    if (absHit) {
+      const iso = normalizeExpiryIso(absHit.value);
+      if (iso) {
+        expiresAt = iso;
+        expirySource = `${src.name}.${absHit.key}`;
+        break;
+      }
+    }
+    const relHit = pickFromObject(src.obj, REL_EXPIRY_KEYS);
+    if (relHit) {
+      const iso = normalizeRelativeExpiryIso(relHit.value, nowMs);
+      if (iso) {
+        expiresAt = iso;
+        expirySource = `${src.name}.${relHit.key}`;
+        break;
+      }
+    }
+  }
   if (expiresAt) account.expiresAt = expiresAt;
-  const uid = pickString(raw, ["userId", "user_id", "ownerUserId", "owner_user_id", "externalUserId"]);
+
+  const uid = pickStringFromSources(sources, ["userId", "user_id", "ownerUserId", "owner_user_id", "externalUserId"]);
   if (uid) account.uid = uid;
-  const phoneCipher = pickString(raw, ["phoneCipher", "phone_cipher"]) || fallbackPhoneCipher;
+  const phoneCipher = pickStringFromSources(sources, ["phoneCipher", "phone_cipher"]) || fallbackPhoneCipher;
   if (phoneCipher) account.phoneCipher = phoneCipher;
+
+  logger?.info?.("xxz account extracted", {
+    credSource,
+    expirySource,
+    expiryKeys: collectExpiryKeyNames(sources),
+  });
   return account;
 }
 
@@ -530,7 +662,7 @@ export function createXxzClient({
           message: redactText(res.message || "短信登录失败。", [cleanPhone, cleanCode]),
         };
       }
-      const account = extractAccount(res.data, defaultTenantId, phoneCipher);
+      const account = extractAccount(res.data, defaultTenantId, phoneCipher, { nowMs: nowImpl(), logger });
       if (!account) {
         return {
           ok: false,
@@ -640,7 +772,7 @@ export function createXxzClient({
         };
       }
 
-      let account = extractAccount(data, attempt.tenantId || defaultTenantId);
+      let account = extractAccount(data, attempt.tenantId || defaultTenantId, "", { nowMs: nowImpl(), logger });
 
       // If /resume or /relay-resume succeeded without inline credentials, attempt
       // /result -> /exchange -> /claim using the PKCE verifier.
@@ -671,7 +803,7 @@ export function createXxzClient({
             };
           }
           if (stepStatus) status = stepStatus;
-          account = extractAccount(stepData, attempt.tenantId || defaultTenantId);
+          account = extractAccount(stepData, attempt.tenantId || defaultTenantId, "", { nowMs: nowImpl(), logger });
           if (account) {
             res = stepRes;
             break;
@@ -808,7 +940,7 @@ export function createXxzClient({
         bodyObj: { scene, pollToken, consumeRequestId },
       });
       const data = isObject(res.data) ? res.data : {};
-      let account = extractAccount(data, attempt.tenantId || defaultTenantId);
+      let account = extractAccount(data, attempt.tenantId || defaultTenantId, "", { nowMs: nowImpl(), logger });
       let status = String(data.status ?? (res.ok ? "RESULT_READY" : "FAILED")).trim().toUpperCase();
       if (res.ok && !account) {
         const polled = await this.pollEnterpriseSso(attempt);
@@ -898,7 +1030,7 @@ export function createXxzClient({
         },
       });
       const data = isObject(res.data) ? res.data : {};
-      let account = extractAccount(data, attempt.tenantId || defaultTenantId, phoneCipher);
+      let account = extractAccount(data, attempt.tenantId || defaultTenantId, phoneCipher, { nowMs: nowImpl(), logger });
       let status = String(data.status ?? (res.ok ? "RESULT_READY" : "FAILED")).trim().toUpperCase();
       if (res.ok && !account) {
         const polled = await this.pollEnterpriseSso(attempt);
@@ -939,14 +1071,13 @@ export function createXxzClient({
     },
 
     async getActivitySummary(account) {
-      const [configRes, eligibilityRes, summaryRes, tokenAccountRes, hangyanRes] = await Promise.all([
+      const [configRes, eligibilityRes, summaryRes, tokenAccountRes] = await Promise.all([
         macJson("GET", PATHS.activityConfig, account),
         macJson("GET", PATHS.activityEligibility, account),
         macJson("GET", PATHS.activitySummary, account),
         macJson("GET", PATHS.tokenAccount, account),
-        macJson("GET", PATHS.hangyanBalance, account),
       ]);
-      const authExpired = [configRes, eligibilityRes, summaryRes, tokenAccountRes, hangyanRes].some(
+      const authExpired = [configRes, eligibilityRes, summaryRes, tokenAccountRes].some(
         (r) => r.authExpired,
       );
       if (authExpired) {
@@ -961,7 +1092,8 @@ export function createXxzClient({
         eligibility: eligibilityRes.ok ? eligibilityRes.data : null,
         summary: summaryRes.ok ? summaryRes.data : null,
         tokenAccount: tokenAccountRes.ok ? tokenAccountRes.data : null,
-        hangyanBalance: hangyanRes.ok ? hangyanRes.data : null,
+        // Cloud gateway has no /fee-meter-service/assistant/hangyan/balance route (404 in v1.6.17).
+        hangyanBalance: null,
       };
     },
 

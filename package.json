@@ -1,6 +1,6 @@
 {
   "name": "xiaxiaozhi-autosign-bot",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Standalone OneBot v11 (NapCat) bot for XiaXiaoZhi (fxz.cmfj-ai.com) daily check-in and quota queries, with optional SOCKS5H proxy for XMU SSO and campus-allowlisted upstreams.",
   "type": "module",
   "license": "AGPL-3.0-only",

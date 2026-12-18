@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { maskQq as defaultMaskQq, redactText as defaultRedactText } from "./redact.mjs";
-import { CAS_TGC_FIELD } from "./xiaxiaozhi/cas.mjs";
+import { reauthAccountWithCas as defaultReauthAccountWithCas } from "./scheduler.mjs";
+import { CAS_TGC_FIELD, hasCasCredentials } from "./xiaxiaozhi/cas.mjs";
 import {
   formatCheckinReport as defaultFormatCheckinReport,
   runCheckinForAccount as defaultRunCheckinForAccount,
@@ -140,11 +141,11 @@ function parseExpiryMs(value, fallbackMs) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackMs;
 }
 
-function formatExpiry(expiresAt, nowMs) {
+function formatExpiry(expiresAt, nowMs, { liveOk = false } = {}) {
   const ms = parseExpiryMs(expiresAt, 0);
-  if (!ms) return "未知";
+  if (!ms) return liveOk ? "当前有效（未返回精确过期时间）" : "未知";
   const diffMs = ms - nowMs;
-  if (diffMs <= 0) return "已过期";
+  if (diffMs <= 0) return liveOk ? "当前有效" : "已过期";
   const hours = diffMs / 3_600_000;
   const shifted = new Date(ms + 8 * 3_600_000);
   const yyyy = shifted.getUTCFullYear();
@@ -201,19 +202,27 @@ function buildAccountRecord(qq, incoming, existing, defaultTenantId, nowMs) {
   return record;
 }
 
+function formatGiftState(gift, label) {
+  if (!gift || typeof gift !== "object") return null;
+  const amt = gift.amount != null ? `（${formatNumber(gift.amount)}）` : "";
+  if (gift.receivedToday === true) return `${label}：今日已领`;
+  if (gift.received === true && gift.canReceive !== true) return `${label}：已领`;
+  if (gift.canReceive === true) return `${label}：可领${amt}`;
+  if (gift.blockReason === "FIRST_GIFT_RECEIVED_TODAY") return `${label}：今日已领新人礼`;
+  if (gift.blockReason === "DAILY_GIFT_RECEIVED_TODAY") return `${label}：明日可领（今日已领每日礼）`;
+  if (gift.blockReason) return `${label}：暂不可领（${gift.blockReason}）`;
+  return `${label}：暂不可领`;
+}
+
 function formatEligibilityLine(eligibility) {
   if (!eligibility || typeof eligibility !== "object") return "未知";
-  const first = eligibility.firstGift;
-  const daily = eligibility.dailyGift;
-  if (first?.receivedToday || daily?.receivedToday) return "今日已领取";
-  if (first?.canReceive) {
-    return first.amount != null ? `可领取首登礼（${first.amount}）` : "可领取首登礼";
-  }
-  if (daily?.canReceive) {
-    return daily.amount != null ? `可领取每日礼（${daily.amount}）` : "可领取每日礼";
-  }
-  const reason = daily?.blockReason || first?.blockReason || eligibility.blockReason;
-  return reason ? `暂不可领取（${reason}）` : "暂不可领取";
+  const parts = [
+    formatGiftState(eligibility.firstGift, "新人"),
+    formatGiftState(eligibility.dailyGift, "每日"),
+  ].filter(Boolean);
+  if (parts.length > 0) return parts.join("；");
+  if (eligibility.blockReason) return `暂不可领取（${eligibility.blockReason}）`;
+  return "暂不可领取";
 }
 
 function formatCheckinSingle(result) {
@@ -246,6 +255,7 @@ export function createCommandHandler({
   shanghaiDateKey = defaultShanghaiDateKey,
   runCheckinForAccount = defaultRunCheckinForAccount,
   formatCheckinReport = defaultFormatCheckinReport,
+  reauthAccountWithCas = defaultReauthAccountWithCas,
 } = {}) {
   const prefix = typeof config.commandPrefix === "string" && config.commandPrefix.length > 0
     ? config.commandPrefix
@@ -338,7 +348,7 @@ export function createCommandHandler({
   }
 
   async function handleStatus(qq, nowMs, reply) {
-    const account = await store.getAccount(qq);
+    let account = await store.getAccount(qq);
     if (!account) {
       await reply(
         `尚未绑定厦小智（fxz.cmfj-ai.com）账号，请发送 ${trigger} login 进行登录。`,
@@ -346,10 +356,27 @@ export function createCommandHandler({
       return;
     }
 
-    const res = await client.getActivitySummary(account);
+    let res = await client.getActivitySummary(account);
+    if (res?.authExpired && account.autoCheckin !== false && hasCasCredentials(account)) {
+      const reauth = await reauthAccountWithCas({
+        client,
+        store,
+        account,
+        allowKickout: config.casAllowKickout !== false,
+        logger,
+      });
+      if (reauth?.ok) {
+        account = reauth.account ?? (await store.getAccount(qq)) ?? account;
+        res = await client.getActivitySummary(account);
+      } else if (reauth?.message) {
+        await reply(`厦小智（fxz.cmfj-ai.com）${reauth.message}`);
+        return;
+      }
+    }
+
     if (res?.authExpired) {
       await reply(
-        `厦小智（fxz.cmfj-ai.com）登录会话已过期，请发送 ${trigger} login 或 ${trigger} sms <手机号> 重新登录。`,
+        `厦小智（fxz.cmfj-ai.com）登录会话已过期，请发送 ${trigger} login 重新登录。`,
       );
       return;
     }
@@ -365,22 +392,25 @@ export function createCommandHandler({
     const unit = acc.quotaDisplayUnit ?? acc.quotaUnit ?? "";
     const used = acc.tokenUsedMonthly ?? acc.usedQuota;
     const limit = acc.tokenLimitMonthly ?? acc.totalQuota;
+    const remaining = acc.tokenRemainingMonthly ?? acc.remainingQuota;
     const unitSuffix = unit ? ` ${unit}` : "";
+    const remainingText =
+      remaining !== undefined && remaining !== null
+        ? `（剩余 ${formatNumber(remaining)}${unitSuffix}）`
+        : "";
 
     const lines = [
       "厦小智（fxz.cmfj-ai.com）账号状态：",
       `- 租户：${account.tenantId || defaultTenantId}`,
       `- 自动签到：${account.autoCheckin ? "已开启" : "已关闭"}`,
       `- 活动余额：${formatNumber(sum.balance)}（累计领取 ${formatNumber(sum.totalReceived)} / 已消耗 ${formatNumber(sum.totalConsumed)}）`,
-      `- 今日签到：${formatEligibilityLine(res.eligibility)}`,
-      `- 本月用量：${formatNumber(used)} / ${formatNumber(limit)}${unitSuffix}`,
-      `- 会话有效期：${formatExpiry(account.expiresAt, nowMs)}`,
+      `- 福利状态：${formatEligibilityLine(res.eligibility)}`,
+      `- 本月用量：${formatNumber(used)} / ${formatNumber(limit)}${unitSuffix}${remainingText}`,
+      `- 会话有效期：${formatExpiry(account.expiresAt, nowMs, { liveOk: true })}`,
     ];
 
     if (res.hangyanBalance !== undefined && res.hangyanBalance !== null) {
       lines.push(`- 航研个人包：已开通可私聊 ${trigger} hangyan 获取直连凭证（不经 VPS 代理）`);
-    } else {
-      lines.push(`- 航研个人包：若已开通个人付费包，可发送 ${trigger} hangyan 查询直连信息`);
     }
 
     await reply(lines.join("\n"));

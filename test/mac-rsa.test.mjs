@@ -461,4 +461,116 @@ describe("client (mocked fetch)", () => {
     assert.equal(qr2.qr.scene, "sc_webp");
     assert.equal(qr2.qr.mimeType, "image/webp");
   });
+
+  it("extracts expiry from credObj without outer attemptId/scene shadowing, supports expireTime/expiresIn/+08:00, and skips hangyan/balance", async () => {
+    const fixedNow = Date.parse("2026-12-18T11:36:00.000Z");
+    const infoLogs = [];
+    const logger = createLogger("info", { write: (lvl, line) => { if (lvl === "info") infoLogs.push(line); } });
+    const seenPaths = [];
+    let mode = "shadow";
+
+    const fetchImpl = async (urlStr) => {
+      const u = new URL(urlStr);
+      seenPaths.push(u.pathname);
+      if (u.pathname.endsWith("/att-e/resume")) {
+        if (mode === "shadow") {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                attemptId: "att-e",
+                status: "LOGIN_SUCCEEDED",
+                expiresAt: "2026-12-18T11:37:00.000Z", // +60s outer attempt TTL must be ignored
+                credentials: {
+                  accessToken: "tok_syn_nested",
+                  macKey: "mac_syn_nested",
+                  expiresAt: "2026-12-25T11:36:00.000Z",
+                  tenantId: "0",
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "no-inner-expiry") {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                scene: "sc_outer",
+                expiresAt: "2026-12-18T11:37:00.000Z",
+                credentials: { accessToken: "tok_syn_2", macKey: "mac_syn_2" },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "naive-expireTime") {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                attemptId: "att-e",
+                expiresIn: 60,
+                credentials: {
+                  accessToken: "tok_syn_3",
+                  macKey: "mac_syn_3",
+                  expireTime: "2026-12-20 08:00:00",
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              attemptId: "att-e",
+              expiresAt: "2026-12-18T11:37:00.000Z",
+              credentials: { accessToken: "tok_syn_4", macKey: "mac_syn_4", expires_in: 3600 },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ code: 200, data: { balance: 100 } }), { status: 200 });
+    };
+
+    const client = createXxzClient({ fetchImpl, macMode: "full", nowImpl: () => fixedNow, logger });
+    const attempt = { attemptId: "att-e", attemptToken: "at_e" };
+
+    mode = "shadow";
+    const r1 = await client.pollEnterpriseSso(attempt);
+    assert.equal(r1.account.expiresAt, "2026-12-25T11:36:00.000Z");
+    assert.equal(r1.account.tenantId, "0");
+
+    mode = "no-inner-expiry";
+    const r2 = await client.pollEnterpriseSso(attempt);
+    assert.equal(r2.account.expiresAt, undefined);
+
+    mode = "naive-expireTime";
+    const r3 = await client.pollEnterpriseSso(attempt);
+    assert.equal(r3.account.expiresAt, "2026-12-20T00:00:00.000Z");
+
+    mode = "relative";
+    const r4 = await client.pollEnterpriseSso(attempt);
+    assert.equal(r4.account.expiresAt, "2026-12-18T12:36:00.000Z");
+
+    // Verify secret-free info log emitted with credSource/expirySource/expiryKeys and no tokens.
+    const joined = infoLogs.join("\n");
+    assert.ok(joined.includes("xxz account extracted"));
+    assert.ok(joined.includes("credentials"));
+    assert.ok(joined.includes("credentials.expiresAt"));
+    assert.equal(joined.includes("tok_syn_nested"), false);
+    assert.equal(joined.includes("mac_syn_nested"), false);
+    assert.equal(joined.includes("att-e"), false);
+
+    // getActivitySummary must NOT call dead /hangyan/balance route and returns hangyanBalance: null.
+    seenPaths.length = 0;
+    const summary = await client.getActivitySummary({ accessToken: "tok", macKey: "mac", tenantId: "0" });
+    assert.equal(summary.ok, true);
+    assert.equal(summary.hangyanBalance, null);
+    assert.equal(seenPaths.some((p) => p.includes("hangyan/balance")), false);
+  });
 });

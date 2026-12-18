@@ -380,7 +380,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 
 ## 10. 当前实测状态与已知限制
 
-截至 `v1.0.0`，下面是实事求是的验证进度表：
+当前实事求是的实测验证进度表：
 
 | 模块 / 接口 | 当前状态 | 说明 |
 | --- | --- | --- |
@@ -389,7 +389,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 | 非移动号码短信受限码（`40109` / `104102`） | **已实测通过** | 已映射到友好提示并引导转微信扫码 |
 | 企业 SSO（`tenantId=10`）完整认证链路 | **已实测通过** | 已实测会话创建、`CLOUD_HTTPS` 回调（无需开放本地 `18530` 或公网 webhook）、`ids.xmu.edu.cn` 常规金智登录页（含隐藏 `dynamicCode`）、OAuth 2.0 授权自动同意、`callback/xmu`、`/relay-resume` 与 `NEED_PHONE` |
 | 微信扫码绑定（`/qr` `SCHOOL`/`xia`、`/status`、`POST /bind-qr`） | **已实测通过** | 上游虽标注 `image/png`，实际返回约 123 KB JPEG（已自动识别）；`POST /bind-qr` 成功返回全部 5 项凭据字段并已静态加密落盘 |
-| `/fee-meter-service/*`（配置、资格、余额、`gifts/receive` 签到） | **✅ 已由校园网路由解决并端到端验证（北京服务器）** | 上游 nginx 对非校园 IP 返回静态 `403`；配置 `XMU_SOCKS5_PROXY` 后 `fxz.cmfj-ai.com` 也走 SOCKS5H 隧道，签到、查余额等已正常，不再依赖出口 IP 在上游白名单内（见 4.1/4.3）；协议与 MAC 签名已与官方 `1.6.17` 逐字节核对并通过全部单元测试 |
+| `/fee-meter-service/*`（`config`、`eligibility`、`account/summary`、`token-accounts/getAccountInfo`、`gifts/receive`） | **✅ 已实测通过** | 已在允许访问的网络中端到端实测通过（`full` MAC 模式、`tenantId="0"`，成功查询余额并领取每日 `+500万`）；部分云服务器或非福建 IP 直连仍会返回上游静态 `403`，需部署在允许访问的节点或通过 `XMU_SOCKS5_PROXY` 走校园网（见 4.1/4.3）；协议与 MAC 签名已与官方 `1.6.17` 逐字节核对并通过全部单元测试 |
 | 可选独立插件 `plugins/local-proxy/`（`127.0.0.1:18540`，`local`/`hangyan`/`auto`） | **单测通过（Mock 上游）；`local` 模式待本机 Windows v1.6.17 实机复核** | 零外部依赖，与核心 Linux Docker 镜像完全隔离 |
 
 你可以随时用仓库内置的独立探针脚本 `scripts/smoke-step0.mjs`（`npm run smoke`）做安全自测——手机号、验证码和 `completion` 只接受环境变量，禁止传命令行参数：
@@ -452,6 +452,9 @@ npm run smoke -- --sso-cancel
 
 **Q9：登录和微信扫码绑定都成功了，但发 `/xxz` 查余额或 `/xxz sign` 签到却报 `HTTP 403`？**  
 这通常不是密码、MAC 签名或配置问题，而是上游 nginx 对 `/fee-meter-service/*` 启用了源 IP 访问限制（部分云服务器或非福建地区 IP 会收到静态 `403` 页面，而 `/uni-interface-service/*` 登录接口仍放行）。在部署机器上运行第 4.1 节的 `curl` 预检命令：若返回 `403`，可将机器人部署到允许访问的本地主机、校园网或福建地区节点；**更简单的办法是配置 `XMU_SOCKS5_PROXY`（或用 `docker-compose.vpn.yml`）走校园网——机器人会把 `fxz.cmfj-ai.com` 也送进 SOCKS5H 隧道**；返回 `401` 才说明网络连通正常。
+
+**Q10：为什么第一天只领到了 `500万`（每日福利），`1000万` 新人福利还没到账？**  
+官方 `1.6.17` 客户端规则明确限制：**“新人福利（1000 万）与每日福利（500 万）不能在同一天领取”**。如果当天已经领取了每日福利，未领取的新人福利可以等到**第二天**再领；只要 `canReceive` 为真，机器人会自动优先领取新人福利（`FIRST_LOGIN`）。
 
 ---
 

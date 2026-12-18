@@ -18,7 +18,15 @@ function createMemoryStore() {
       return accounts.get(qq) ?? null;
     },
     async saveAccount(qq, record) {
-      accounts.set(qq, structuredClone(record));
+      const prev = accounts.get(qq) ?? {};
+      const next = structuredClone(record);
+      for (const key of ["casStudentId", "casPassword", CAS_TGC_FIELD]) {
+        if (next[key] === undefined && prev[key] !== undefined) {
+          next[key] = prev[key];
+        }
+      }
+      accounts.set(qq, next);
+      return structuredClone(next);
     },
     async deleteAccount(qq) {
       return accounts.delete(qq);
@@ -1426,5 +1434,139 @@ describe("runScheduledCheckin report routing (#148)", () => {
     assert.equal(sent[0].params.group_id, 20001);
     assert.match(sent[0].params.message, /1\*\*\*1/);
     assert.equal(sent[0].params.message.includes("10051"), false);
+  });
+});
+
+describe("handleStatus auto-refresh & stale expiresAt (#186)", () => {
+  it("auto-refreshes once on authExpired when autoCheckin !== false + CAS creds, and skips when disabled or already retried", async () => {
+    let summaryCalls = 0;
+    let alwaysExpired = false;
+    const nowMs = Date.parse("2026-12-18T11:40:00.000Z");
+    const h = makeHarness({
+      nowMs,
+      config: { casAllowKickout: false },
+      client: {
+        async getActivitySummary(account) {
+          summaryCalls += 1;
+          h.calls.push({ fn: "getActivitySummary", token: account.accessToken });
+          if (alwaysExpired || account.accessToken === "tok_synthetic_expired") {
+            return { ok: false, code: "401", authExpired: true };
+          }
+          return {
+            ok: true,
+            code: "200",
+            summary: { balance: 5000000, totalReceived: 5000000, totalConsumed: 0 },
+            eligibility: {
+              firstGift: { canReceive: false, blockReason: "DAILY_GIFT_RECEIVED_TODAY" },
+              dailyGift: { receivedToday: true },
+            },
+            tokenAccount: {
+              tokenUsedMonthly: 100,
+              tokenLimitMonthly: 5000000,
+              tokenRemainingMonthly: 4999900,
+              quotaDisplayUnit: "tokens",
+            },
+            hangyanBalance: null,
+          };
+        },
+        async loginWithCas(opts) {
+          h.calls.push({ fn: "loginWithCas", allowKickout: opts.allowKickout });
+          return {
+            status: "OK",
+            account: {
+              accessToken: "tok_synthetic_refreshed",
+              macKey: "key_synthetic_refreshed",
+              tenantId: "0",
+              expiresAt: nowMs + 7 * 86_400_000,
+            },
+            [CAS_TGC_FIELD]: "tok_synthetic_tgc_new",
+          };
+        },
+      },
+    });
+
+    await h.store.saveAccount("10060", {
+      qq: "10060",
+      accessToken: "tok_synthetic_expired",
+      macKey: "key_synthetic_expired",
+      tenantId: "0",
+      autoCheckin: true,
+      casStudentId: "SYN20260060",
+      casPassword: "secret pwd",
+    });
+
+    const r1 = await h.send({ messageType: "private", userId: "10060", rawMessage: "/xxz" });
+    assert.equal(summaryCalls, 2);
+    const casCalls = h.calls.filter((c) => c.fn === "loginWithCas");
+    assert.equal(casCalls.length, 1);
+    assert.equal(casCalls[0].allowKickout, false);
+    assert.match(r1[0], /5,000,000/);
+    assert.match(r1[0], /剩余 4,999,900 tokens/);
+    assert.match(r1[0], /新人：明日可领/);
+    assert.match(r1[0], /每日：今日已领/);
+    assert.equal(r1[0].includes("航研个人包"), false);
+    assert.equal((await h.store.getAccount("10060")).accessToken, "tok_synthetic_refreshed");
+
+    // Single-shot guard: if re-query is STILL authExpired, do not loop
+    alwaysExpired = true;
+    await h.send({ messageType: "private", userId: "10060", rawMessage: "/xxz" });
+    assert.equal(h.calls.filter((c) => c.fn === "loginWithCas").length, 2);
+
+    // Disabled autoCheckin -> does NOT auto-refresh
+    await h.store.saveAccount("10061", {
+      qq: "10061",
+      accessToken: "tok_synthetic_expired",
+      macKey: "key_synthetic_expired",
+      tenantId: "0",
+      autoCheckin: false,
+      casStudentId: "SYN20260061",
+      casPassword: "secret pwd",
+    });
+    const rOff = await h.send({ messageType: "private", userId: "10061", rawMessage: "/xxz" });
+    assert.match(rOff[0], /登录会话已过期/);
+    assert.equal(h.calls.filter((c) => c.fn === "loginWithCas").length, 2);
+  });
+
+  it("suppresses 已过期 when res.ok === true with stale or missing stored expiresAt", async () => {
+    const nowMs = Date.parse("2026-12-18T11:40:00.000Z");
+    const h = makeHarness({
+      nowMs,
+      client: {
+        async getActivitySummary() {
+          return {
+            ok: true,
+            code: "200",
+            summary: { balance: 100, totalReceived: 100, totalConsumed: 0 },
+            eligibility: { firstGift: { canReceive: true, amount: 10000000 } },
+            tokenAccount: { tokenUsedMonthly: 0, tokenLimitMonthly: 100 },
+            hangyanBalance: null,
+          };
+        },
+      },
+    });
+
+    await h.store.saveAccount("10062", {
+      qq: "10062",
+      accessToken: "tok_synthetic_ok",
+      macKey: "key_synthetic_ok",
+      tenantId: "0",
+      autoCheckin: true,
+      expiresAt: nowMs - 60_000, // stale stored timestamp (+60s envelope bug)
+    });
+    const rStale = await h.send({ messageType: "private", userId: "10062", rawMessage: "/xxz" });
+    assert.match(rStale[0], /会话有效期：当前有效/);
+    assert.equal(rStale[0].includes("已过期"), false);
+    assert.match(rStale[0], /新人：可领（10,000,000）/);
+
+    await h.store.saveAccount("10063", {
+      qq: "10063",
+      accessToken: "tok_synthetic_ok",
+      macKey: "key_synthetic_ok",
+      tenantId: "0",
+      autoCheckin: true,
+    });
+    const rMissing = await h.send({ messageType: "private", userId: "10063", rawMessage: "/xxz" });
+    assert.match(rMissing[0], /会话有效期：当前有效（未返回精确过期时间）/);
+    assert.equal(rMissing[0].includes("已过期"), false);
   });
 });

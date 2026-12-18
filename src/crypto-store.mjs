@@ -330,8 +330,20 @@ export function createStore({ dataDir, masterKey, logger = null }) {
         const doc = await readAuditDoc();
         const list = Array.isArray(doc.days[date]) ? doc.days[date] : [];
         const idx = list.findIndex((item) => item?.qqMasked === qqMasked);
-        if (idx >= 0) list[idx] = safeEntry;
-        else list.push(safeEntry);
+        let stored = safeEntry;
+        if (idx >= 0) {
+          const prev = list[idx];
+          if (prev?.status === "claimed" && safeEntry.status === "already") {
+            stored = {
+              ...safeEntry,
+              status: "claimed",
+              ...(typeof prev.credit === "number" && Number.isFinite(prev.credit) ? { credit: prev.credit } : {}),
+            };
+          }
+          list[idx] = stored;
+        } else {
+          list.push(stored);
+        }
         doc.days[date] = list;
 
         const keys = Object.keys(doc.days).sort().reverse();
@@ -341,7 +353,7 @@ export function createStore({ dataDir, masterKey, logger = null }) {
           }
         }
         await writeFileAtomic(auditPath, JSON.stringify({ version: 1, days: doc.days }, null, 2), 0o600);
-        return { ...safeEntry };
+        return { ...stored };
       });
     },
 

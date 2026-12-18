@@ -118,6 +118,18 @@ describe("crypto-store", () => {
       const latest = await store.getCheckinAudit("2026-01-35");
       assert.equal(latest.length, 1);
       assert.equal(latest[0].qqMasked, "123***89");
+
+      // Repeat same-day "already" must preserve existing "claimed" status and credit.
+      const repeat = await store.recordCheckinAudit("2026-01-35", {
+        qqMasked: "123***89",
+        status: "already",
+        message: "already claimed",
+      });
+      assert.equal(repeat.status, "claimed");
+      assert.equal(repeat.credit, 5000000);
+      const afterRepeat = await store.getCheckinAudit("2026-01-35");
+      assert.equal(afterRepeat[0].status, "claimed");
+      assert.equal(afterRepeat[0].credit, 5000000);
     });
   });
 });
