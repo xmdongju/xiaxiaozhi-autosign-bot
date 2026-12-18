@@ -1109,7 +1109,17 @@ async function runSsoStep({ baseUrl, networkProfile, timeoutMs, doCheckin, force
       return;
     }
 
-    if (forceBindQr || ["AUTHORIZED", "CONFIRMED", "SCANNED_CONFIRMED", "CONSUMED"].includes(qrStatus)) {
+    if (qrStatus === "CONSUMED") {
+      sso.qr = null;
+      await saveSsoState(sso);
+      printStep("sso_qr_terminal", {
+        qrStatus,
+        message: "QR session already consumed; re-run --sso-step to generate a fresh QR or verify status.",
+      });
+      return;
+    }
+
+    if (forceBindQr || ["AUTHORIZED", "DELIVERING", "CONFIRMED", "SCANNED_CONFIRMED"].includes(qrStatus)) {
       const consumeRequestId = sso.qr.consumeRequestId || randomUUID();
       sso.qr.consumeRequestId = consumeRequestId;
       await saveSsoState(sso);

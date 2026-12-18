@@ -16,7 +16,9 @@ import {
   DEFAULT_FXZ_ORIGIN,
   createOriginCookieJar,
   encryptCasPassword,
+  extractOAuthConsentAction,
   parseCasLoginPage,
+  summarizeConsentForms,
 } from "../src/xiaxiaozhi/cas.mjs";
 import { runCheckinForAccount, runDailyCheckinBatch } from "../src/xiaxiaozhi/checkin.mjs";
 import { createXxzClient } from "../src/xiaxiaozhi/client.mjs";
@@ -676,5 +678,325 @@ describe("encrypted CAS persistence, redaction, and scheduler auto-relogin", () 
       assert.equal(ran, true);
       assert.deepEqual(seenOpts, [false]);
     });
+  });
+});
+
+describe("OAuth 2.0 consent page auto-approval (#114)", () => {
+  const CONSENT_HTML = `
+    <html><head><title>厦门大学统一身份认证</title></head><body>
+      <form id="denyForm" method="post" action="/authserver/oauth2.0/authorize?client_id=1">
+        <input type="hidden" name="user_oauth_approval" value="false" />
+        <input type="hidden" name="deny_token" value="SECRET_DENY_VAL_999" />
+        <button type="submit" name="deny" value="1">拒绝</button>
+      </form>
+      <form id="confirmationForm" method="post" action="/authserver/oauth2.0/confirm?state=SECRET_QS_777">
+        <input type="hidden" name="user_oauth_approval" value="" />
+        <input type="hidden" name="_csrf" value="tok&amp;quot;val&amp;1" />
+        <input type="hidden" name="client_secret_like" value="SECRET_HIDDEN_VAL_888" />
+        <input type="checkbox" name="scope.profile" value="true" checked />
+        <input type="checkbox" name="scope.optional" value="true" />
+        <input type="checkbox" name="scope.disabled" value="true" checked disabled />
+        <button type="submit" name="cancel" value="1">取消</button>
+        <button type="submit" name="authorize" value="yes">同意授权</button>
+      </form>
+    </body></html>`;
+
+  it("(a) auto-submits approval POST after password login, skips deny form, and keeps headers/TGC off fxz", async () => {
+    let attemptState = "";
+    let consentPost = null;
+    let fxzCallbackHeaders = null;
+
+    const fetchImpl = async (urlStr, init = {}) => {
+      const url = new URL(urlStr);
+      const method = (init.method || "GET").toUpperCase();
+      const headers = new Headers(init.headers);
+      if (url.hostname === "fxz.cmfj-ai.com") {
+        assert.equal((headers.get("cookie") || "").includes(CAS_TGC_COOKIE), false);
+      }
+
+      if (method === "POST" && url.pathname.endsWith("/enterprise/desktop/attempts")) {
+        attemptState = JSON.parse(init.body).state;
+        return jsonResp({
+          code: "200",
+          data: {
+            attemptId: "att_con",
+            attemptToken: "at_con",
+            authorizeUrl: `${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/start/att_con`,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/oauth/start/att_con")) {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/login?service=oauth`, 302, [
+          ["set-cookie", "__Secure-fxz_enterprise_c=fxz_c1; Path=/; Secure; HttpOnly"],
+        ]);
+      }
+      if (method === "GET" && url.pathname === "/authserver/login") {
+        return htmlResp(
+          `<form id="pwdFromId"><input name="execution" value="ex_c"/><input id="pwdEncryptSalt" value="${SYNTHETIC_SALT}"/></form>`,
+        );
+      }
+      if (method === "POST" && url.pathname === "/authserver/login") {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize?client_id=1#frag`, 302, [
+          ["set-cookie", `${CAS_TGC_COOKIE}=${SYNTHETIC_TGC_NEW}; Path=/authserver; Secure; HttpOnly`],
+        ]);
+      }
+      if (method === "GET" && url.pathname === "/authserver/oauth2.0/authorize") {
+        return htmlResp(CONSENT_HTML);
+      }
+      if (method === "POST" && url.pathname === "/authserver/oauth2.0/confirm") {
+        consentPost = {
+          url: urlStr,
+          origin: headers.get("origin"),
+          referer: headers.get("referer"),
+          contentType: headers.get("content-type"),
+          cookie: headers.get("cookie") || "",
+          params: Object.fromEntries(new URLSearchParams(init.body).entries()),
+        };
+        return redirectResp(`${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/callback/xmu?code=ok`, 302);
+      }
+      if (url.pathname.endsWith("/oauth/callback/xmu")) {
+        fxzCallbackHeaders = {
+          origin: headers.get("origin"),
+          referer: headers.get("referer"),
+          cookie: headers.get("cookie") || "",
+        };
+        return redirectResp(
+          `http://127.0.0.1:18530/api/desktop/auth/enterprise/oauth/relay?completion=${SYNTHETIC_COMPLETION}&state=${attemptState}`,
+          302,
+        );
+      }
+      if (method === "POST" && url.pathname.endsWith("/relay-resume")) {
+        return jsonResp({
+          code: "200",
+          data: { accessToken: "tok_syn_con", macKey: "mac_syn_con", uid: "u_con" },
+        });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    const client = createXxzClient({ fetchImpl });
+    const res = await client.loginWithCas({ casStudentId: SYNTHETIC_SID, casPassword: SYNTHETIC_PWD });
+    assert.equal(res.status, "OK");
+    assert.equal(res.account.accessToken, "tok_syn_con");
+    assert.equal(res[CAS_TGC_FIELD], SYNTHETIC_TGC_NEW);
+
+    assert.ok(consentPost);
+    assert.equal(consentPost.origin, DEFAULT_CAS_ORIGIN);
+    assert.equal(consentPost.referer, `${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize?client_id=1`);
+    assert.equal(consentPost.contentType, "application/x-www-form-urlencoded");
+    assert.ok(consentPost.cookie.includes(`${CAS_TGC_COOKIE}=${SYNTHETIC_TGC_NEW}`));
+    assert.deepEqual(consentPost.params, {
+      user_oauth_approval: "true",
+      _csrf: 'tok&quot;val&1',
+      client_secret_like: "SECRET_HIDDEN_VAL_888",
+      "scope.profile": "true",
+      authorize: "yes",
+    });
+
+    // One-shot Origin/Referer must NOT leak onto fxz callback.
+    assert.equal(fxzCallbackHeaders.origin, null);
+    assert.equal(fxzCallbackHeaders.referer, null);
+    assert.ok(fxzCallbackHeaders.cookie.includes("__Secure-fxz_enterprise_c=fxz_c1"));
+  });
+
+  it("(a2) falls back to same-origin approval <a> link only when no POST form exists", () => {
+    const html = `
+      <a href="/authserver/logout">退出</a>
+      <a href="/authserver/oauth2.0/cancel">取消</a>
+      <a href="https://evil.invalid/confirm">同意</a>
+      <a href="/authserver/oauth2.0/callbackAuthorize?ticket=t1">同意并继续</a>`;
+    const action = extractOAuthConsentAction(
+      html,
+      `${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize`,
+      DEFAULT_CAS_ORIGIN,
+    );
+    assert.equal(action.kind, "get");
+    assert.equal(action.url.href, `${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/callbackAuthorize?ticket=t1`);
+  });
+
+  it("(b) refuses cross-origin <form action> and never sends POST", async () => {
+    let evilHit = false;
+    let cancelled = false;
+    const warns = [];
+    const evilHtml = `
+      <form method="post" action="https://evil.invalid/steal?token=SECRET_EVIL_QS">
+        <input type="hidden" name="user_oauth_approval" value="true" />
+        <button type="submit">同意</button>
+      </form>`;
+
+    const fetchImpl = async (urlStr, init = {}) => {
+      const url = new URL(urlStr);
+      const method = (init.method || "GET").toUpperCase();
+      if (url.hostname === "evil.invalid") {
+        evilHit = true;
+        return htmlResp("bad");
+      }
+      if (method === "POST" && url.pathname.endsWith("/enterprise/desktop/attempts")) {
+        return jsonResp({
+          code: "200",
+          data: {
+            attemptId: "att_x",
+            attemptToken: "at_x",
+            authorizeUrl: `${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/start/att_x`,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/oauth/start/att_x")) {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize`, 302);
+      }
+      if (method === "GET" && url.pathname === "/authserver/oauth2.0/authorize") {
+        return htmlResp(evilHtml);
+      }
+      if (method === "POST" && url.pathname.endsWith("/cancel")) {
+        cancelled = true;
+        return jsonResp({ code: "200", data: { cancelled: true } });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    const logger = createLogger("warn", { write: (_l, line) => warns.push(line) });
+    const client = createXxzClient({ fetchImpl, logger });
+    const res = await client.loginWithCas({ [CAS_TGC_FIELD]: SYNTHETIC_TGC_OLD });
+    assert.equal(res.status, "ERROR");
+    assert.equal(evilHit, false);
+    assert.equal(cancelled, true);
+    const joined = warns.join("\n");
+    assert.equal(joined.includes("SECRET_EVIL_QS"), false);
+    assert.ok(joined.includes("cross-origin"));
+  });
+
+  it("(c) submits consent at most once (no loop) and formSummary never includes field values or query strings", async () => {
+    let consentPosts = 0;
+    const warns = [];
+
+    const fetchImpl = async (urlStr, init = {}) => {
+      const url = new URL(urlStr);
+      const method = (init.method || "GET").toUpperCase();
+      if (method === "POST" && url.pathname.endsWith("/enterprise/desktop/attempts")) {
+        return jsonResp({
+          code: "200",
+          data: {
+            attemptId: "att_loop",
+            attemptToken: "at_loop",
+            authorizeUrl: `${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/start/att_loop`,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/oauth/start/att_loop")) {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize?q=SECRET_QUERY_1`, 302);
+      }
+      if (method === "GET" && url.pathname === "/authserver/oauth2.0/authorize") {
+        return htmlResp(CONSENT_HTML);
+      }
+      if (method === "POST" && url.pathname === "/authserver/oauth2.0/confirm") {
+        consentPosts += 1;
+        // Return consent page again to simulate stuck/looping consent.
+        return htmlResp(CONSENT_HTML);
+      }
+      if (method === "POST" && url.pathname.endsWith("/cancel")) {
+        return jsonResp({ code: "200", data: { cancelled: true } });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    const logger = createLogger("warn", { write: (_l, line) => warns.push(line) });
+    const client = createXxzClient({ fetchImpl, logger });
+    const res = await client.loginWithCas({ [CAS_TGC_FIELD]: SYNTHETIC_TGC_OLD });
+    assert.equal(res.status, "ERROR");
+    assert.equal(consentPosts, 1);
+
+    const joined = warns.join("\n");
+    assert.ok(joined.includes("already_submitted"));
+    assert.ok(joined.includes("user_oauth_approval:hidden"));
+    assert.ok(joined.includes("authorize:button-submit"));
+    assert.equal(joined.includes("SECRET_HIDDEN_VAL_888"), false);
+    assert.equal(joined.includes("SECRET_DENY_VAL_999"), false);
+    assert.equal(joined.includes("SECRET_QS_777"), false);
+    assert.equal(joined.includes("SECRET_QUERY_1"), false);
+
+    // Direct helper check.
+    const { forms } = summarizeConsentForms(CONSENT_HTML, `${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize?x=SECRET_QUERY_1`);
+    assert.equal(forms.length, 2);
+    assert.equal(forms[1].actionPath, "/authserver/oauth2.0/confirm");
+    assert.equal(forms[1].method, "POST");
+    assert.equal(JSON.stringify(forms).includes("SECRET_"), false);
+  });
+
+  it("(d) never submits consent when CAPTCHA/MFA is detected", async () => {
+    let posted = false;
+    const captchaConsentHtml = `${CONSENT_HTML}<img src="/authserver/getCaptcha.htl?r=1" />`;
+    const fetchImpl = async (urlStr, init = {}) => {
+      const url = new URL(urlStr);
+      const method = (init.method || "GET").toUpperCase();
+      if (method === "POST" && url.pathname.endsWith("/enterprise/desktop/attempts")) {
+        return jsonResp({
+          code: "200",
+          data: {
+            attemptId: "att_cm",
+            attemptToken: "at_cm",
+            authorizeUrl: `${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/start/att_cm`,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/oauth/start/att_cm")) {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize`, 302);
+      }
+      if (method === "GET" && url.pathname === "/authserver/oauth2.0/authorize") {
+        return htmlResp(captchaConsentHtml);
+      }
+      if (method === "POST" && url.hostname === "ids.xmu.edu.cn") {
+        posted = true;
+        return htmlResp("should not happen");
+      }
+      if (method === "POST" && url.pathname.endsWith("/cancel")) {
+        return jsonResp({ code: "200", data: { cancelled: true } });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    const client = createXxzClient({ fetchImpl });
+    const res = await client.loginWithCas({ [CAS_TGC_FIELD]: SYNTHETIC_TGC_OLD });
+    assert.equal(res.status, "CAPTCHA_REQUIRED");
+    assert.equal(posted, false);
+  });
+
+  it("(e) skips consent submission when autoApproveConsent is false", async () => {
+    let posted = false;
+    const fetchImpl = async (urlStr, init = {}) => {
+      const url = new URL(urlStr);
+      const method = (init.method || "GET").toUpperCase();
+      if (method === "POST" && url.pathname.endsWith("/enterprise/desktop/attempts")) {
+        return jsonResp({
+          code: "200",
+          data: {
+            attemptId: "att_off",
+            attemptToken: "at_off",
+            authorizeUrl: `${DEFAULT_FXZ_ORIGIN}/uni-interface-service/assistant/auth/enterprise/oauth/start/att_off`,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/oauth/start/att_off")) {
+        return redirectResp(`${DEFAULT_CAS_ORIGIN}/authserver/oauth2.0/authorize`, 302);
+      }
+      if (method === "GET" && url.pathname === "/authserver/oauth2.0/authorize") {
+        return htmlResp(CONSENT_HTML);
+      }
+      if (method === "POST" && url.hostname === "ids.xmu.edu.cn") {
+        posted = true;
+        return htmlResp("should not happen");
+      }
+      if (method === "POST" && url.pathname.endsWith("/cancel")) {
+        return jsonResp({ code: "200", data: { cancelled: true } });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    const client = createXxzClient({ fetchImpl });
+    const res = await client.loginWithCas({
+      [CAS_TGC_FIELD]: SYNTHETIC_TGC_OLD,
+      autoApproveConsent: false,
+    });
+    assert.equal(res.status, "ERROR");
+    assert.equal(posted, false);
   });
 });

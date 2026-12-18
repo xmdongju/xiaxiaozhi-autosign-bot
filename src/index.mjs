@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createServer } from "node:http";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createCommandHandler } from "./commands.mjs";
 import { loadConfig } from "./config.mjs";
 import { createStore } from "./crypto-store.mjs";
 import { createOneBotClient } from "./onebot.mjs";
-import { createLogger } from "./redact.mjs";
+import { createLogger, maskQq } from "./redact.mjs";
 import { createScheduler } from "./scheduler.mjs";
-import { formatCheckinReport, runDailyCheckinBatch } from "./xiaxiaozhi/checkin.mjs";
+import {
+  formatCheckinReport,
+  runCheckinForAccount,
+  runDailyCheckinBatch,
+  shanghaiDateKey,
+} from "./xiaxiaozhi/checkin.mjs";
 import { createXxzClient } from "./xiaxiaozhi/client.mjs";
 
 function toNumericOrString(id) {
@@ -16,6 +23,144 @@ function toNumericOrString(id) {
     if (Number.isSafeInteger(n)) return n;
   }
   return s;
+}
+
+function formatPrivateDailyResult(dateStr, result, commandPrefix = "/") {
+  const trigger = `${commandPrefix || "/"}xxz`;
+  const status = result?.status ?? "failed";
+  const credit =
+    typeof result?.credit === "number" && Number.isFinite(result.credit) && result.credit > 0
+      ? `（+${result.credit}）`
+      : "";
+  const detail = result?.message ? `：${result.message}` : "";
+  switch (status) {
+    case "claimed":
+      return `厦小智（${dateStr}）每日自动签到成功${credit}`;
+    case "already":
+      return `厦小智（${dateStr}）今日已完成签到`;
+    case "auth_expired":
+      return `厦小智（${dateStr}）每日自动签到失败：登录已过期，请私聊发送 ${trigger} login 重新登录。`;
+    case "skipped":
+      return `厦小智（${dateStr}）每日自动签到已跳过${detail}`;
+    default:
+      return `厦小智（${dateStr}）每日自动签到失败${detail || `，稍后可发 ${trigger} sign 重试。`}`;
+  }
+}
+
+export async function runScheduledCheckin({
+  config,
+  client,
+  store,
+  onebot,
+  logger,
+  now = new Date(),
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  runBatch = runDailyCheckinBatch,
+  runSingle = runCheckinForAccount,
+}) {
+  const notifyGroups = Array.isArray(config.checkinNotifyGroups) ? config.checkinNotifyGroups : [];
+  let summary;
+
+  if (notifyGroups.length > 0) {
+    summary = await runBatch({
+      client,
+      store,
+      now,
+      jitterSec: config.checkinJitterSec,
+      reauthLeadSec: config.casReauthLeadSec,
+      allowKickout: config.casAllowKickout,
+      logger,
+      sleepImpl,
+    });
+    if (summary.entries.length > 0) {
+      const report = formatCheckinReport(summary.date, summary.entries);
+      for (const groupId of notifyGroups) {
+        try {
+          await onebot.callApi("send_group_msg", {
+            group_id: toNumericOrString(groupId),
+            message: report,
+          });
+        } catch (err) {
+          logger?.error?.("failed to send checkin report to group", {
+            error: err?.message ?? String(err),
+          });
+        }
+      }
+    }
+  } else {
+    // No CHECKIN_NOTIFY_GROUPS configured: iterate active accounts directly so each
+    // processed user's raw QQ stays paired 1:1 with its own result for a private DM
+    // without putting raw QQ IDs into checkin-audit.json.
+    const date = shanghaiDateKey(now);
+    const accounts = await store.listAccounts();
+    const active = accounts.filter((acc) => acc && acc.autoCheckin !== false && acc.qq);
+    const counts = { claimed: 0, already: 0, authExpired: 0, failed: 0, skipped: 0 };
+    const entries = [];
+    const maxJitterMs = Math.max(0, Number(config.checkinJitterSec) || 0) * 1000;
+
+    for (let i = 0; i < active.length; i += 1) {
+      if (i > 0 && maxJitterMs > 0) {
+        const delay = Math.floor(Math.random() * maxJitterMs);
+        if (delay > 0) await sleepImpl(delay);
+      }
+      const account = active[i];
+      let result;
+      try {
+        result = await runSingle({
+          client,
+          store,
+          account,
+          now,
+          logger,
+          allowCasRelogin: true,
+          reauthLeadSec: config.casReauthLeadSec,
+          allowKickout: config.casAllowKickout,
+        });
+      } catch (err) {
+        const qqMasked = maskQq(account.qq);
+        logger?.warn?.("checkin batch item error", {
+          qqMasked,
+          error: err?.message ?? String(err),
+        });
+        result = { qqMasked, status: "failed", message: "签到执行异常。" };
+        try {
+          await store.recordCheckinAudit?.(date, result);
+        } catch {}
+      }
+      entries.push(result);
+      if (result.status === "claimed") counts.claimed += 1;
+      else if (result.status === "already") counts.already += 1;
+      else if (result.status === "auth_expired") counts.authExpired += 1;
+      else if (result.status === "skipped") counts.skipped += 1;
+      else counts.failed += 1;
+
+      try {
+        await onebot.callApi("send_private_msg", {
+          user_id: toNumericOrString(account.qq),
+          message: formatPrivateDailyResult(date, result, config.commandPrefix),
+        });
+      } catch (err) {
+        logger?.error?.("failed to send private checkin result", {
+          qqMasked: result.qqMasked ?? maskQq(account.qq),
+          error: err?.message ?? String(err),
+        });
+      }
+    }
+
+    summary = { date, total: active.length, ...counts, entries };
+  }
+
+  logger?.info?.("daily checkin batch finished", {
+    date: summary.date,
+    total: summary.total,
+    claimed: summary.claimed,
+    already: summary.already,
+    authExpired: summary.authExpired,
+    skipped: summary.skipped,
+    failed: summary.failed,
+  });
+
+  return summary;
 }
 
 function startHealthServer(port, getStatus, logger) {
@@ -108,38 +253,13 @@ async function main() {
     allowKickout: config.casAllowKickout,
     logger,
     onRun: async () => {
-      const summary = await runDailyCheckinBatch({
+      await runScheduledCheckin({
+        config,
         client,
         store,
-        jitterSec: config.checkinJitterSec,
-        reauthLeadSec: config.casReauthLeadSec,
-        allowKickout: config.casAllowKickout,
+        onebot,
         logger,
       });
-      logger.info("daily checkin batch finished", {
-        date: summary.date,
-        total: summary.total,
-        claimed: summary.claimed,
-        already: summary.already,
-        authExpired: summary.authExpired,
-        skipped: summary.skipped,
-        failed: summary.failed,
-      });
-      if (summary.entries.length > 0 && config.checkinNotifyGroups.length > 0) {
-        const report = formatCheckinReport(summary.date, summary.entries);
-        for (const groupId of config.checkinNotifyGroups) {
-          try {
-            await onebot.callApi("send_group_msg", {
-              group_id: toNumericOrString(groupId),
-              message: report,
-            });
-          } catch (err) {
-            logger.error("failed to send checkin report to group", {
-              error: err?.message ?? String(err),
-            });
-          }
-        }
-      }
     },
   });
 
@@ -175,6 +295,9 @@ async function main() {
     shuttingDown = true;
     logger.info("shutting down", { signal });
     try {
+      handleMessage.close?.();
+    } catch {}
+    try {
       scheduler.stop();
     } catch {}
     const tasks = [onebot.stop()];
@@ -189,13 +312,16 @@ async function main() {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
-main().catch((err) => {
-  console.error(
-    JSON.stringify({
-      level: "error",
-      msg: "fatal startup error",
-      error: err?.message ?? String(err),
-    }),
-  );
-  process.exit(1);
-});
+const isMain = Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+if (isMain) {
+  main().catch((err) => {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "fatal startup error",
+        error: err?.message ?? String(err),
+      }),
+    );
+    process.exit(1);
+  });
+}

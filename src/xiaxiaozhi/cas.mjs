@@ -271,18 +271,29 @@ export function createOriginCookieJar({ nowImpl = () => Date.now() } = {}) {
 
 function decodeBasicEntities(text) {
   return String(text ?? "")
-    .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;|&#x27;/gi, "'")
     .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">");
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
 }
 
 function extractAttr(tag, attrName) {
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
   const m = re.exec(tag);
   if (!m) return null;
-  return decodeBasicEntities(m[1] ?? m[2] ?? "");
+  return decodeBasicEntities(m[1] ?? m[2] ?? m[3] ?? "");
+}
+
+function hasBooleanAttr(tag, attrName) {
+  const re = new RegExp(`(?:^|[\\s/])${attrName}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`]+))?(?=[\\s/>]|$)`, "i");
+  return re.test(tag);
+}
+
+function stripTags(html) {
+  return decodeBasicEntities(String(html ?? "").replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function extractInputValue(html, predicate) {
@@ -452,6 +463,227 @@ function extractCompletionFromFxzBody(text) {
   return m ? decodeURIComponent(m[1]) : "";
 }
 
+const CONSENT_DENY_RE = /(?:deny|cancel|reject|refuse|disagree|logout|signout|取消|拒绝|不同意|退出)/i;
+const CONSENT_APPROVE_RE = /(?:allow|approve|authorize|agree|confirm|callbackauthorize|accept|同意|允许|授权|确认)/i;
+
+function isOAuthConsentPath(pathname) {
+  const lower = String(pathname ?? "").toLowerCase();
+  return lower.includes("/authserver/oauth2.0/authorize") || lower.includes("/authserver/oauth2.0/confirm");
+}
+
+function isSameOriginAllowed(url, casOrigin) {
+  if (url.origin !== casOrigin) return false;
+  if (url.protocol === "https:") return true;
+  return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+}
+
+function sanitizeFieldName(raw) {
+  const cleaned = String(raw ?? "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 48);
+  return cleaned || "unnamed";
+}
+
+function sanitizeFieldType(raw, fallback = "text") {
+  const cleaned = String(raw ?? "").trim().toLowerCase().replace(/[^a-z]/g, "").slice(0, 20);
+  return cleaned || fallback;
+}
+
+/**
+ * Produce a strictly secret-free summary of forms on a CAS page:
+ * ONLY actionPath (no query/hash, cross-origin masked), method, and name:type pairs.
+ * Never includes field values, query strings, or free-form text.
+ */
+export function summarizeConsentForms(htmlInput, currentUrl) {
+  const html = String(htmlInput ?? "");
+  const base = currentUrl instanceof URL ? currentUrl : new URL(String(currentUrl));
+  const forms = [];
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let fm;
+  while ((fm = formRe.exec(html)) !== null) {
+    const openAttrs = fm[1];
+    const inner = fm[2];
+    const method = (extractAttr(openAttrs, "method") || "get").trim().toUpperCase().replace(/[^A-Z]/g, "") || "GET";
+    const rawAction = extractAttr(openAttrs, "action");
+    let actionPath = base.pathname;
+    if (rawAction && rawAction.trim()) {
+      try {
+        const resolved = new URL(rawAction.trim(), base);
+        actionPath = resolved.origin === base.origin ? resolved.pathname : "cross-origin";
+      } catch {
+        actionPath = "invalid";
+      }
+    }
+    const fields = [];
+    const inputRe = /<input\b[^>]*>/gi;
+    let im;
+    while ((im = inputRe.exec(inner)) !== null) {
+      const name = sanitizeFieldName(extractAttr(im[0], "name"));
+      const type = sanitizeFieldType(extractAttr(im[0], "type"), "text");
+      fields.push(`${name}:${type}`);
+    }
+    const btnRe = /<button\b([^>]*)>[\s\S]*?<\/button>/gi;
+    let bm;
+    while ((bm = btnRe.exec(inner)) !== null) {
+      const name = sanitizeFieldName(extractAttr(bm[1], "name"));
+      const type = sanitizeFieldType(extractAttr(bm[1], "type"), "submit");
+      fields.push(`${name}:button-${type}`);
+    }
+    forms.push({ actionPath, method, fields });
+  }
+  const hasConfirmLink = /<a\b[^>]*href\s*=\s*(?:"[^"]*(?:confirm|callbackAuthorize|allow|approve)[^"]*"|'[^']*(?:confirm|callbackAuthorize|allow|approve)[^']*')/i.test(html);
+  return { forms, hasConfirmLink };
+}
+
+/**
+ * Extract a same-origin OAuth 2.0 approval action (POST form preferred, else <a> link)
+ * from a Wisedu/Spring CAS consent page. Skips deny/cancel/reject forms and never
+ * returns a cross-origin or non-HTTPS (unless loopback) target.
+ */
+export function extractOAuthConsentAction(htmlInput, currentUrl, casOrigin) {
+  const html = String(htmlInput ?? "");
+  const base = currentUrl instanceof URL ? currentUrl : new URL(String(currentUrl));
+  let rejectedCrossOrigin = false;
+  let preferred = null;
+  let fallbackPost = null;
+
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let fm;
+  while ((fm = formRe.exec(html)) !== null) {
+    const openAttrs = fm[1];
+    const inner = fm[2];
+    const method = (extractAttr(openAttrs, "method") || "get").trim().toLowerCase();
+    if (method !== "post") continue;
+
+    const formMeta = [
+      extractAttr(openAttrs, "id") || "",
+      extractAttr(openAttrs, "class") || "",
+      extractAttr(openAttrs, "name") || "",
+      extractAttr(openAttrs, "action") || "",
+    ].join(" ");
+    if (CONSENT_DENY_RE.test(formMeta)) continue;
+
+    const inputs = [];
+    const inputRe = /<input\b[^>]*>/gi;
+    let im;
+    let isExplicitDenyHidden = false;
+    let hasApprovalSignal = CONSENT_APPROVE_RE.test(formMeta);
+    while ((im = inputRe.exec(inner)) !== null) {
+      const tag = im[0];
+      if (hasBooleanAttr(tag, "disabled")) continue;
+      const type = (extractAttr(tag, "type") || "text").trim().toLowerCase();
+      const name = extractAttr(tag, "name") || "";
+      const value = extractAttr(tag, "value") ?? "";
+      const id = extractAttr(tag, "id") || "";
+      const checked = hasBooleanAttr(tag, "checked");
+      if (type === "hidden" && name === "user_oauth_approval") {
+        if (value.trim().toLowerCase() === "false") {
+          isExplicitDenyHidden = true;
+          break;
+        }
+        hasApprovalSignal = true;
+      }
+      inputs.push({ type, name, value, id, checked });
+    }
+    if (isExplicitDenyHidden) continue;
+
+    const submits = [];
+    for (const inp of inputs) {
+      if (inp.type === "submit") {
+        submits.push({
+          name: inp.name,
+          value: inp.value,
+          label: `${inp.value} ${inp.name} ${inp.id}`.trim(),
+        });
+      }
+    }
+    const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+    let bm;
+    while ((bm = btnRe.exec(inner)) !== null) {
+      if (hasBooleanAttr(bm[1], "disabled")) continue;
+      const bType = (extractAttr(bm[1], "type") || "submit").trim().toLowerCase();
+      if (bType !== "submit") continue;
+      const name = extractAttr(bm[1], "name") || "";
+      const value = extractAttr(bm[1], "value") ?? "";
+      const id = extractAttr(bm[1], "id") || "";
+      const text = stripTags(bm[2]);
+      submits.push({ name, value, label: `${text} ${value} ${name} ${id}`.trim() });
+    }
+
+    const approvalButton = submits.find(
+      (s) => CONSENT_APPROVE_RE.test(s.label) && !CONSENT_DENY_RE.test(s.label),
+    );
+    if (approvalButton) hasApprovalSignal = true;
+
+    const allButtonsDeny = submits.length > 0 && submits.every((s) => CONSENT_DENY_RE.test(s.label));
+    if (allButtonsDeny && !approvalButton) continue;
+
+    if (!hasApprovalSignal) {
+      const formText = stripTags(inner);
+      if (CONSENT_DENY_RE.test(formText) && !CONSENT_APPROVE_RE.test(formText)) continue;
+      if (CONSENT_APPROVE_RE.test(formText)) hasApprovalSignal = true;
+    }
+
+    const rawAction = extractAttr(openAttrs, "action");
+    let actionUrl;
+    try {
+      actionUrl = new URL(rawAction && rawAction.trim() ? rawAction.trim() : base.href, base);
+    } catch {
+      continue;
+    }
+    if (!isSameOriginAllowed(actionUrl, casOrigin)) {
+      rejectedCrossOrigin = true;
+      continue;
+    }
+
+    const params = new URLSearchParams();
+    for (const inp of inputs) {
+      if (!inp.name) continue;
+      if (inp.type === "hidden") {
+        const val = inp.name === "user_oauth_approval" && !inp.value.trim() ? "true" : inp.value;
+        params.append(inp.name, val);
+      } else if ((inp.type === "checkbox" || inp.type === "radio") && inp.checked) {
+        params.append(inp.name, inp.value || "on");
+      }
+    }
+    if (approvalButton?.name) {
+      params.append(approvalButton.name, approvalButton.value);
+    }
+
+    const candidate = { kind: "post", url: actionUrl, params };
+    if (hasApprovalSignal && !preferred) {
+      preferred = candidate;
+      break;
+    }
+    if (!fallbackPost) fallbackPost = candidate;
+  }
+
+  if (preferred) return preferred;
+  if (fallbackPost) return fallbackPost;
+
+  // Fallback: same-origin approval <a href="..."> only when no usable POST form exists.
+  const linkRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let lm;
+  while ((lm = linkRe.exec(html)) !== null) {
+    const openAttrs = lm[1];
+    const href = (extractAttr(openAttrs, "href") || "").trim();
+    if (!href || href.startsWith("#") || /^(?:javascript|mailto|data):/i.test(href)) continue;
+    let linkUrl;
+    try {
+      linkUrl = new URL(href, base);
+    } catch {
+      continue;
+    }
+    if (!isSameOriginAllowed(linkUrl, casOrigin)) continue;
+    const text = stripTags(lm[2]);
+    const meta = `${linkUrl.pathname} ${text} ${extractAttr(openAttrs, "id") || ""} ${extractAttr(openAttrs, "class") || ""}`;
+    if (CONSENT_DENY_RE.test(meta)) continue;
+    if (CONSENT_APPROVE_RE.test(linkUrl.pathname) || CONSENT_APPROVE_RE.test(text)) {
+      return { kind: "get", url: linkUrl };
+    }
+  }
+
+  return { kind: "none", rejectedCrossOrigin };
+}
+
 function buildResult(obj, tgcValue) {
   const out = { ...obj };
   if (tgcValue) out[CAS_TGC_FIELD] = tgcValue;
@@ -488,6 +720,7 @@ export async function exchangeCasOAuth(opts = {}) {
   const fxzOrigin = new URL(opts.fxzBaseUrl || DEFAULT_FXZ_ORIGIN).origin;
   const casOrigin = new URL(opts.casOrigin || DEFAULT_CAS_ORIGIN).origin;
   const allowKickout = opts.allowKickout !== false;
+  const autoApproveConsent = opts.autoApproveConsent !== false;
   const maxHops = Number.isInteger(opts.maxHops) && opts.maxHops > 0 ? opts.maxHops : DEFAULT_MAX_HOPS;
   const logger = opts.logger ?? null;
   const extraSecrets = [initialTgc, casStudentId, casPassword].filter((s) => s.length >= 4);
@@ -517,8 +750,10 @@ export async function exchangeCasOAuth(opts = {}) {
   let method = "GET";
   let body = undefined;
   let contentType = null;
+  let extraHeaders = {};
   let submittedCreds = false;
   let submittedKickout = false;
+  let consentSubmitted = false;
   let sawCas = false;
 
   const currentTgc = () => jar.getCookie(casOrigin, CAS_TGC_COOKIE, DEFAULT_CAS_COOKIE_PATH) || "";
@@ -536,6 +771,10 @@ export async function exchangeCasOAuth(opts = {}) {
       accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
       "user-agent": DEFAULT_USER_AGENT,
     });
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null && v !== "") headers.set(k, String(v));
+    }
+    extraHeaders = {};
     const cookieHeader = jar.getCookieHeader(currentUrl);
     if (cookieHeader) headers.set("cookie", cookieHeader);
     if (contentType) headers.set("content-type", contentType);
@@ -629,7 +868,11 @@ export async function exchangeCasOAuth(opts = {}) {
         );
       }
 
-      if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === "POST")) {
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && method === "POST") ||
+        (consentSubmitted && method === "POST")
+      ) {
         method = "GET";
         body = undefined;
         contentType = null;
@@ -664,6 +907,109 @@ export async function exchangeCasOAuth(opts = {}) {
             ok: false,
             code: "CAPTCHA_REQUIRED",
             message: "统一身份认证触发了验证码或二次认证，请改用私聊 /xxz sso 在浏览器中完成授权。",
+          },
+          currentTgc(),
+        );
+      }
+      // Handle Wisedu/Spring OAuth 2.0 consent confirmation page BEFORE submittedCreds check,
+      // because a password POST succeeds and redirects straight onto /authserver/oauth2.0/authorize.
+      if (isOAuthConsentPath(currentUrl.pathname) && !page.hasForm && !page.isKickout) {
+        const logConsentDiag = (reason, extra = {}) => {
+          const { forms, hasConfirmLink } = summarizeConsentForms(html, currentUrl);
+          logger?.warn?.("cas oauth consent stopped", {
+            reason,
+            hop,
+            status: response.status,
+            path: currentUrl.pathname,
+            consentSubmitted,
+            autoApproveConsent,
+            hasConfirmLink,
+            bodyLen: html.length,
+            formSummary: forms,
+            ...extra,
+          });
+        };
+        if (response.status !== 200) {
+          logConsentDiag("non_200");
+          return buildResult(
+            {
+              ok: false,
+              code: "ERROR",
+              message: `统一身份认证授权确认页返回异常状态（HTTP ${response.status}），请改用私聊 /xxz sso 手动授权。`,
+            },
+            currentTgc(),
+          );
+        }
+        if (consentSubmitted) {
+          logConsentDiag("already_submitted");
+          return buildResult(
+            {
+              ok: false,
+              code: "ERROR",
+              message: "统一身份认证授权确认页未能自动完成，请改用私聊 /xxz sso 手动授权。",
+            },
+            currentTgc(),
+          );
+        }
+        if (!autoApproveConsent) {
+          logConsentDiag("auto_approve_disabled");
+          return buildResult(
+            {
+              ok: false,
+              code: "ERROR",
+              message: "统一身份认证需要手动确认授权，请改用私聊 /xxz sso 完成授权。",
+            },
+            currentTgc(),
+          );
+        }
+        const action = extractOAuthConsentAction(html, currentUrl, casOrigin);
+        if (action.kind === "none") {
+          logConsentDiag(action.rejectedCrossOrigin ? "cross_origin_form" : "no_approval_action", {
+            rejectedCrossOrigin: action.rejectedCrossOrigin,
+          });
+          return buildResult(
+            {
+              ok: false,
+              code: "ERROR",
+              message: action.rejectedCrossOrigin
+                ? "统一身份认证授权表单指向了外部域名，已拒绝提交，请改用私聊 /xxz sso。"
+                : "未能识别统一身份认证授权确认表单，请改用私聊 /xxz sso 手动授权。",
+            },
+            currentTgc(),
+          );
+        }
+        const refererUrl = new URL(currentUrl.href);
+        refererUrl.hash = "";
+        consentSubmitted = true;
+        currentUrl = action.url;
+        if (action.kind === "post") {
+          method = "POST";
+          body = action.params.toString();
+          contentType = "application/x-www-form-urlencoded";
+          extraHeaders = { origin: casOrigin, referer: refererUrl.href };
+        } else {
+          method = "GET";
+          body = undefined;
+          contentType = null;
+          extraHeaders = { referer: refererUrl.href };
+        }
+        continue;
+      }
+      if (consentSubmitted) {
+        const { forms, hasConfirmLink } = summarizeConsentForms(html, currentUrl);
+        logger?.warn?.("cas oauth consent landed on unexpected page", {
+          hop,
+          status: response.status,
+          path: currentUrl.pathname,
+          hasConfirmLink,
+          bodyLen: html.length,
+          formSummary: forms,
+        });
+        return buildResult(
+          {
+            ok: false,
+            code: "ERROR",
+            message: "统一身份认证授权确认后未完成跳转，请改用私聊 /xxz sso 手动授权。",
           },
           currentTgc(),
         );
@@ -822,6 +1168,7 @@ export async function loginWithCas(opts = {}) {
     fxzBaseUrl: opts.fxzBaseUrl,
     casOrigin: opts.casOrigin,
     allowKickout: opts.allowKickout,
+    autoApproveConsent: opts.autoApproveConsent,
     maxHops: opts.maxHops,
     logger: opts.logger,
   });

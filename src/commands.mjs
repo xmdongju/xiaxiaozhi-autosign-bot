@@ -10,18 +10,26 @@ import {
 const SMS_TTL_MS = 5 * 60_000;
 const SSO_DEFAULT_TTL_MS = 5 * 60_000;
 const QR_DEFAULT_TTL_MS = 2 * 60_000;
+const DEFAULT_QR_POLL_INTERVAL_MS = 3_000;
+const QR_POLL_MAX_DURATION_MS = 5 * 60_000;
+const QR_POLL_MAX_CONSECUTIVE_ERRORS = 5;
 const MAX_SMS_CODE_ATTEMPTS = 3;
 const DEFAULT_HANGYAN_BASE_URL = "https://ai.soho.komect.com/ai/llm/gw/v1";
 
-const QR_WAIT_STATUSES = new Set(["WAITING", "WAIT", "PENDING", "SCANNED"]);
+const QR_WAIT_STATUSES = new Set(["WAITING", "WAIT", "PENDING", "PROCESSING"]);
+const QR_SCANNED_STATUSES = new Set(["SCANNED", "CONFIRMING"]);
 const QR_EXPIRED_STATUSES = new Set(["EXPIRED", "CANCELLED", "CANCELED", "REJECTED"]);
+const QR_CONSUMED_STATUSES = new Set(["CONSUMED"]);
 
 const SENSITIVE_SUBCOMMANDS = new Set([
-  "",
   "login",
   "loginpwd",
   "clearpwd",
   "sso",
+  "qr",
+  "refresh",
+  "bind",
+  "cancel",
   "sms",
   "code",
   "status",
@@ -33,6 +41,13 @@ const SENSITIVE_SUBCOMMANDS = new Set([
 
 function noopLogger() {
   return { info() {}, warn() {}, error() {}, debug() {} };
+}
+
+async function safeReply(reply, text) {
+  if (typeof reply !== "function" || !text) return;
+  try {
+    await reply(text);
+  } catch {}
 }
 
 function stripCqCodes(raw) {
@@ -54,8 +69,8 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function parseLoginPwdArgs(cleaned, trigger) {
-  const re = new RegExp(`^${escapeRegExp(trigger)}\\s+loginpwd(?:\\s+(.*))?$`);
+function parseLoginPwdArgs(cleaned, trigger, commandWord = "loginpwd") {
+  const re = new RegExp(`^${escapeRegExp(trigger)}\\s+${escapeRegExp(commandWord)}(?:\\s+(.*))?$`);
   const match = re.exec(cleaned);
   if (!match || !match[1]) return null;
   const rest = match[1];
@@ -151,35 +166,21 @@ function groupHelp(prefix) {
   const p = `${prefix}xxz`;
   return [
     "厦小智（fxz.cmfj-ai.com）群聊命令：",
-    `${p} checkin / ${p} report — 查看今日脱敏签到汇总`,
-    `${p} help — 显示本帮助`,
-    `登录、查余额与自动签到开关请私聊发送 ${p} help。`,
+    `${p} / ${p} sign — 查看今日脱敏签到汇总`,
+    `登录与个人管理请私聊发送 ${p} help。`,
   ].join("\n");
 }
 
 function privateHelp(prefix) {
   const p = `${prefix}xxz`;
   return [
-    "厦小智（fxz.cmfj-ai.com）私聊命令：",
-    `${p} / ${p} status — 查看余额、月度用量与签到状态`,
-    `${p} loginpwd <学工号> <密码> — 使用厦大 CAS 账密登录并加密保存（支持自动续期）`,
-    `${p} clearpwd — 仅清除已保存的加密 CAS 凭据（保留当前厦小智会话）`,
-    `${p} login / ${p} sso — 发起厦大统一身份认证 SSO 浏览器登录（免存密码）`,
-    `${p} sso done [回调链接或令牌] — 浏览器完成授权后领取会话`,
-    `${p} sso qr — 获取微信扫码绑定二维码（首次未绑定推荐）`,
-    `${p} sso refresh — 刷新微信绑定二维码`,
-    `${p} sso bind — 微信确认扫码后完成绑定并登录`,
-    `${p} sso sms <手机号> — 发送 SSO 绑定短信（仅限中国移动）`,
-    `${p} sso code <6位数字> — 提交 SSO 绑定短信验证码`,
-    `${p} sso cancel — 取消进行中的 SSO 登录`,
-    `${p} sms <手机号> — 发送短信验证码（仅限中国移动）`,
-    `${p} code <6位数字> — 使用验证码完成登录`,
-    `${p} checkin — 立即为本人执行一次签到`,
-    `${p} report — 查看今日脱敏签到汇总`,
+    "厦小智（fxz.cmfj-ai.com）命令：",
+    `${p} — 查看余额、用量与签到状态（群聊发 ${p} 查看今日汇总）`,
+    `${p} login — 登录绑定（私聊发 ${p} login 查看账密 / 浏览器方式）`,
+    `${p} sign — 立即手动签到一次`,
     `${p} on / ${p} off — 开启或关闭每日自动签到`,
-    `${p} hangyan — 获取航研个人付费包直连信息（不经 VPS 代理）`,
-    `${p} logout — 删除本地加密保存的会话与全部 CAS 凭据`,
-    `${p} help — 显示本帮助`,
+    `${p} logout — 退出并清除本地全部加密凭据`,
+    `${p} hangyan — 获取航研个人付费包直连凭证`,
   ].join("\n");
 }
 
@@ -239,6 +240,7 @@ export function createCommandHandler({
   client,
   logger = noopLogger(),
   now = () => Date.now(),
+  qrPollIntervalMs = DEFAULT_QR_POLL_INTERVAL_MS,
   maskQq = defaultMaskQq,
   redactText = defaultRedactText,
   shanghaiDateKey = defaultShanghaiDateKey,
@@ -251,9 +253,34 @@ export function createCommandHandler({
   const trigger = `${prefix}xxz`;
   const defaultTenantId = config.xxzTenantId || "10";
   const allowedGroupIds = config.allowedGroupIds instanceof Set ? config.allowedGroupIds : new Set();
+  const pollIntervalMs =
+    typeof qrPollIntervalMs === "number" && Number.isFinite(qrPollIntervalMs)
+      ? Math.max(0, qrPollIntervalMs)
+      : DEFAULT_QR_POLL_INTERVAL_MS;
 
   const pendingSms = new Map();
   const pendingSso = new Map();
+  const activePollers = new Map();
+  const bindingQqs = new Set();
+  let pollerSeq = 0;
+  let disposed = false;
+
+  function stopQrPoller(qq) {
+    const entry = activePollers.get(qq);
+    if (!entry) return;
+    activePollers.delete(qq);
+    if (entry.timer) clearTimeout(entry.timer);
+    try {
+      entry.controller.abort();
+    } catch {}
+  }
+
+  function disposeAllPollers() {
+    disposed = true;
+    for (const qq of [...activePollers.keys()]) {
+      stopQrPoller(qq);
+    }
+  }
 
   function pruneExpired(nowMs) {
     for (const [k, v] of pendingSms.entries()) {
@@ -261,6 +288,7 @@ export function createCommandHandler({
     }
     for (const [k, v] of pendingSso.entries()) {
       if (v.expiresAt <= nowMs) {
+        stopQrPoller(k);
         pendingSso.delete(k);
       } else if (v.bindSms && v.bindSms.expiresAt <= nowMs) {
         v.bindSms = null;
@@ -284,9 +312,9 @@ export function createCommandHandler({
       return;
     }
 
-    if (sub === "checkin" || sub === "report") {
+    if (sub === "" || sub === "sign" || sub === "checkin" || sub === "report") {
       logger.info("command group report", {
-        sub,
+        sub: sub || "summary",
         user: maskQq(userId),
       });
       await handleReport(nowMs, reply);
@@ -295,17 +323,17 @@ export function createCommandHandler({
 
     if (SENSITIVE_SUBCOMMANDS.has(sub)) {
       logger.info("command group redirected to dm", {
-        sub: sub || "status",
+        sub,
         user: maskQq(userId),
       });
       await reply(
-        `为保护账号与隐私，请私聊机器人执行 ${trigger} ${sub || "status"}（若消息含密码、手机号或验证码请立即撤回）。`,
+        `为保护账号与隐私，请私聊机器人执行 ${trigger} ${sub}（若消息含密码、手机号或验证码请立即撤回）。`,
       );
       return;
     }
 
     await reply(
-      `不支持该子命令。群聊仅支持小写命令 ${trigger} checkin、${trigger} report、${trigger} help；其他操作请私聊。`,
+      `不支持该子命令。群聊仅支持 ${trigger} 和 ${trigger} sign（查看今日脱敏汇总）；其他操作请私聊。`,
     );
   }
 
@@ -313,7 +341,7 @@ export function createCommandHandler({
     const account = await store.getAccount(qq);
     if (!account) {
       await reply(
-        `尚未绑定厦小智（fxz.cmfj-ai.com）账号。\n请发送 ${trigger} login（厦大统一身份认证 SSO）或 ${trigger} sms <手机号>（仅限中国移动）。`,
+        `尚未绑定厦小智（fxz.cmfj-ai.com）账号，请发送 ${trigger} login 进行登录。`,
       );
       return;
     }
@@ -361,17 +389,49 @@ export function createCommandHandler({
   async function requirePendingSso(qq, nowMs, reply) {
     const pending = pendingSso.get(qq);
     if (!pending || pending.expiresAt <= nowMs) {
+      stopQrPoller(qq);
       pendingSso.delete(qq);
-      await reply(`没有有效或未过期的 SSO 登录会话，请重新发送 ${trigger} login。`);
+      await reply(`没有有效或未过期的 SSO 登录会话，请重新发送 ${trigger} login sso。`);
       return null;
     }
     return pending;
   }
 
+  async function maybeRunFirstBindCheckin({ qq, existedBefore, record, nowMs }) {
+    if (existedBefore) return "";
+    try {
+      const result = await runCheckinForAccount({
+        client,
+        store,
+        account: record,
+        now: new Date(nowMs),
+        logger,
+        allowCasRelogin: false,
+      });
+      const status = result?.status ?? "failed";
+      const credit =
+        result?.credit !== undefined && result?.credit !== null ? ` +${result.credit}` : "";
+      if (status === "claimed") return `今日顺手签到：已领取${credit}`;
+      if (status === "already") return "今日顺手签到：今日已签过";
+      if (status === "skipped") {
+        return `今日顺手签到：已跳过${result?.message ? `（${result.message}）` : ""}`;
+      }
+      return `今日顺手签到暂未成功，稍后可发 ${trigger} sign 重试。`;
+    } catch (err) {
+      logger.warn("first-bind checkin failed", {
+        user: maskQq(qq),
+        error: err?.message ?? String(err),
+      });
+      return `今日顺手签到暂未成功，稍后可发 ${trigger} sign 重试。`;
+    }
+  }
+
   async function saveSsoAccount(qq, account, nowMs, extraCasCreds = null) {
+    stopQrPoller(qq);
     const pending = pendingSso.get(qq);
     const casCreds = extraCasCreds ?? pending?.casCreds ?? null;
     const existing = await store.getAccount(qq);
+    const existedBefore = Boolean(existing);
     const record = buildAccountRecord(qq, account, existing, defaultTenantId, nowMs);
     if (casCreds) {
       if (casCreds.casStudentId) record.casStudentId = casCreds.casStudentId;
@@ -380,7 +440,224 @@ export function createCommandHandler({
     }
     await store.saveAccount(qq, record);
     pendingSso.delete(qq);
-    return { record, savedCas: Boolean(casCreds) };
+    const checkinLine = await maybeRunFirstBindCheckin({ qq, existedBefore, record, nowMs });
+    return { record, savedCas: Boolean(casCreds), existedBefore, checkinLine };
+  }
+
+  async function executeBindQr(qq, pending, qrSession, nowMs, reply, { isAuto = false } = {}) {
+    if (bindingQqs.has(qq)) {
+      if (!isAuto) {
+        await safeReply(reply, "正在完成微信绑定，请稍候片刻…");
+      }
+      return "busy";
+    }
+    if (pendingSso.get(qq) !== pending || pending.qrSession?.scene !== qrSession.scene) {
+      return "stale";
+    }
+
+    bindingQqs.add(qq);
+    try {
+      const bound = await client.bindPhoneQr(pending.attempt, qrSession);
+      if (pendingSso.get(qq) !== pending || pending.qrSession?.scene !== qrSession.scene) {
+        return "stale";
+      }
+      if (bound?.account) {
+        const { record, savedCas, checkinLine } = await saveSsoAccount(qq, bound.account, nowMs);
+        const casNote = savedCas ? "（含加密保存的 CAS 凭据，用于自动续期）" : "";
+        const suffix = checkinLine ? `\n${checkinLine}` : "";
+        await safeReply(
+          reply,
+          `厦小智（fxz.cmfj-ai.com）微信扫码绑定并登录成功！会话已加密保存${casNote}，每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。${suffix}`,
+        );
+        return "bound";
+      }
+      if (bound?.ok) {
+        await safeReply(
+          reply,
+          `微信绑定已提交（状态：${bound.status || "RESULT_READY"}），请稍候发送 ${trigger} sso done 领取会话。`,
+        );
+        return "submitted";
+      }
+      await safeReply(
+        reply,
+        `微信绑定尚未完成（${bound?.status || bound?.code || "ERR"}）：${bound?.message || `请确认已在微信中授权后重试 ${trigger} sso bind`}`,
+      );
+      return "failed";
+    } catch {
+      if (!isAuto) {
+        await safeReply(reply, `微信绑定请求异常，请稍后重试 ${trigger} sso bind。`);
+      }
+      return "error";
+    } finally {
+      bindingQqs.delete(qq);
+    }
+  }
+
+  function startQrPoller(qq, pending, qrSession, reply) {
+    stopQrPoller(qq);
+    if (disposed || !(pollIntervalMs > 0)) return;
+    if (typeof client.getWechatQrStatus !== "function") return;
+    if (!qrSession?.scene || !qrSession?.pollToken) return;
+
+    const startedAtMs = now();
+    const qrExpiresAtMs = parseExpiryMs(qrSession.expiresAt, startedAtMs + QR_POLL_MAX_DURATION_MS);
+    const deadlineMs = Math.min(qrExpiresAtMs, startedAtMs + QR_POLL_MAX_DURATION_MS);
+    const scene = qrSession.scene;
+    const gen = ++pollerSeq;
+    const controller = new AbortController();
+    const entry = { gen, scene, timer: null, controller };
+    activePollers.set(qq, entry);
+
+    let scannedNotified = false;
+    let consecutiveErrors = 0;
+
+    const isStillActive = () => {
+      if (disposed || controller.signal.aborted) return false;
+      const cur = activePollers.get(qq);
+      if (!cur || cur.gen !== gen || cur.scene !== scene) return false;
+      const curPending = pendingSso.get(qq);
+      return Boolean(curPending && curPending === pending && curPending.qrSession?.scene === scene);
+    };
+
+    const notifyExpiredAndStop = async () => {
+      const shouldNotify = isStillActive();
+      if (shouldNotify) {
+        pending.qrSession = null;
+        pending.hadQr = true;
+      }
+      if (activePollers.get(qq)?.gen === gen) {
+        stopQrPoller(qq);
+      }
+      if (shouldNotify) {
+        await safeReply(
+          reply,
+          `二维码已过期，如需绑定请重新发 ${trigger} sso refresh 或重新登录。`,
+        );
+      }
+    };
+
+    const stopSelf = () => {
+      if (activePollers.get(qq)?.gen === gen) {
+        stopQrPoller(qq);
+      }
+    };
+
+    const scheduleNext = () => {
+      if (!isStillActive()) {
+        stopSelf();
+        return;
+      }
+      const remaining = deadlineMs - now();
+      if (remaining <= 0) {
+        void notifyExpiredAndStop();
+        return;
+      }
+      const delay = Math.min(pollIntervalMs, remaining);
+      const timer = setTimeout(() => {
+        entry.timer = null;
+        void tick();
+      }, delay);
+      timer.unref?.();
+      entry.timer = timer;
+    };
+
+    const tick = async () => {
+      if (!isStillActive()) {
+        stopSelf();
+        return;
+      }
+      if (now() >= deadlineMs) {
+        await notifyExpiredAndStop();
+        return;
+      }
+      if (bindingQqs.has(qq)) {
+        scheduleNext();
+        return;
+      }
+
+      let qrStatus;
+      try {
+        qrStatus = await client.getWechatQrStatus(qrSession);
+      } catch {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= QR_POLL_MAX_CONSECUTIVE_ERRORS) {
+          stopSelf();
+          return;
+        }
+        scheduleNext();
+        return;
+      }
+
+      if (!isStillActive()) {
+        stopSelf();
+        return;
+      }
+
+      if (!qrStatus?.ok) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= QR_POLL_MAX_CONSECUTIVE_ERRORS) {
+          stopSelf();
+          return;
+        }
+        scheduleNext();
+        return;
+      }
+
+      const st = String(qrStatus.status ?? "UNKNOWN").toUpperCase();
+      if (st === "UNKNOWN") {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= QR_POLL_MAX_CONSECUTIVE_ERRORS) {
+          stopSelf();
+          return;
+        }
+        scheduleNext();
+        return;
+      }
+
+      consecutiveErrors = 0;
+      qrSession.status = st;
+
+      if (QR_WAIT_STATUSES.has(st)) {
+        scheduleNext();
+        return;
+      }
+
+      if (QR_SCANNED_STATUSES.has(st)) {
+        if (!scannedNotified) {
+          scannedNotified = true;
+          await safeReply(reply, "已扫码，请在微信中点击确认绑定…");
+        }
+        scheduleNext();
+        return;
+      }
+
+      if (QR_EXPIRED_STATUSES.has(st)) {
+        await notifyExpiredAndStop();
+        return;
+      }
+
+      if (QR_CONSUMED_STATUSES.has(st)) {
+        const shouldNotify = isStillActive();
+        if (shouldNotify) {
+          pending.qrSession = null;
+          pending.hadQr = true;
+        }
+        stopSelf();
+        if (shouldNotify) {
+          await safeReply(
+            reply,
+            `二维码已被使用，若尚未完成登录请发送 ${trigger} sso done 或重新发 ${trigger} refresh。`,
+          );
+        }
+        return;
+      }
+
+      // Ready statuses (e.g. AUTHORIZED / DELIVERING / CONFIRMED) trigger bind
+      stopSelf();
+      await executeBindQr(qq, pending, qrSession, now(), reply, { isAuto: true });
+    };
+
+    scheduleNext();
   }
 
   async function handleSso(qq, action, arg, nowMs, reply) {
@@ -392,6 +669,7 @@ export function createCommandHandler({
     }
 
     if (action === "cancel") {
+      stopQrPoller(qq);
       const pending = pendingSso.get(qq);
       pendingSso.delete(qq);
       if (!pending) {
@@ -423,9 +701,10 @@ export function createCommandHandler({
         ? await client.pollEnterpriseSso(pending.attempt, { completion })
         : await client.pollEnterpriseSso(pending.attempt);
       if (poll?.account) {
-        const { record } = await saveSsoAccount(qq, poll.account, nowMs);
+        const { record, checkinLine } = await saveSsoAccount(qq, poll.account, nowMs);
+        const suffix = checkinLine ? `\n${checkinLine}` : "";
         await reply(
-          `厦小智（fxz.cmfj-ai.com）SSO 登录成功，会话已加密保存。每日自动签到已${record.autoCheckin ? "开启" : "关闭"}（发送 ${trigger} off / on 可切换）。`,
+          `厦小智（fxz.cmfj-ai.com）SSO 登录成功，会话已加密保存。每日自动签到已${record.autoCheckin ? "开启" : "关闭"}（发送 ${trigger} off / on 可切换）。${suffix}`,
         );
         return;
       }
@@ -443,6 +722,7 @@ export function createCommandHandler({
       }
 
       if (status === "EXPIRED" || status === "CANCELLED" || status === "FAILED" || status === "INTERRUPTED") {
+        stopQrPoller(qq);
         pendingSso.delete(qq);
         await reply(
           `本次 SSO 登录已结束（${status}）${poll?.message ? `：${poll.message}` : ""}，请重新发送 ${trigger} login。`,
@@ -459,8 +739,10 @@ export function createCommandHandler({
     if (action === "qr") {
       const pending = await requirePendingSso(qq, nowMs, reply);
       if (!pending) return;
+      stopQrPoller(qq);
 
       const res = await client.startPhoneQr(pending.attempt);
+      if (pendingSso.get(qq) !== pending) return;
       if (!res?.ok || !res.qr?.scene) {
         await reply(
           `生成微信绑定二维码失败（${res?.code ?? "ERR"}）：${res?.message || `请先完成 SSO 授权并发送 ${trigger} sso done 确认状态`}`,
@@ -474,32 +756,40 @@ export function createCommandHandler({
         return;
       }
 
-      pending.qrSession = {
+      const qrSession = {
         scene: res.qr.scene,
         pollToken: res.qr.pollToken,
         status: res.qr.status,
         expiresAt: res.qr.expiresAt,
       };
+      pending.qrSession = qrSession;
       const ttlText = formatShortTtl(res.qr.expiresAt, nowMs, QR_DEFAULT_TTL_MS);
       await reply(
         [
           `[CQ:image,file=base64://${b64}]`,
           `请使用微信扫描上方二维码并确认授权（${ttlText}内有效，仅限本私聊会话）。`,
-          `确认后请发送 ${trigger} sso bind 完成绑定；若二维码过期请发送 ${trigger} sso refresh。`,
+          `扫码并在微信确认后会自动完成绑定（如未自动完成，可手动发送 ${trigger} sso bind 或 ${trigger} bind）；若过期请发送 ${trigger} sso refresh。`,
         ].join("\n"),
       );
+      if (pendingSso.get(qq) === pending && pending.qrSession?.scene === qrSession.scene) {
+        startQrPoller(qq, pending, qrSession, reply);
+      }
       return;
     }
 
     if (action === "refresh") {
       const pending = await requirePendingSso(qq, nowMs, reply);
       if (!pending) return;
-      if (!pending.qrSession) {
+      if (!pending.qrSession && !pending.hadQr) {
         await reply(`当前没有可刷新的微信二维码，请先发送 ${trigger} sso qr。`);
         return;
       }
+      stopQrPoller(qq);
 
-      const res = await client.refreshPhoneQr(pending.attempt, pending.qrSession);
+      const res = pending.qrSession
+        ? await client.refreshPhoneQr(pending.attempt, pending.qrSession)
+        : await client.startPhoneQr(pending.attempt);
+      if (pendingSso.get(qq) !== pending) return;
       if (!res?.ok || !res.qr?.scene) {
         await reply(
           `刷新微信绑定二维码失败（${res?.code ?? "ERR"}）：${res?.message || `请尝试重新发送 ${trigger} sso qr`}`,
@@ -513,33 +803,46 @@ export function createCommandHandler({
         return;
       }
 
-      pending.qrSession = {
+      const qrSession = {
         scene: res.qr.scene,
         pollToken: res.qr.pollToken,
         status: res.qr.status,
         expiresAt: res.qr.expiresAt,
       };
+      pending.qrSession = qrSession;
       const ttlText = formatShortTtl(res.qr.expiresAt, nowMs, QR_DEFAULT_TTL_MS);
       await reply(
         [
           `[CQ:image,file=base64://${b64}]`,
           `微信绑定二维码已刷新（${ttlText}内有效）。`,
-          `扫码确认后请发送 ${trigger} sso bind 完成绑定。`,
+          `扫码并在微信确认后会自动完成绑定（如未自动完成，可手动发送 ${trigger} sso bind 或 ${trigger} bind）。`,
         ].join("\n"),
       );
+      if (pendingSso.get(qq) === pending && pending.qrSession?.scene === qrSession.scene) {
+        startQrPoller(qq, pending, qrSession, reply);
+      }
       return;
     }
 
     if (action === "bind") {
       const pending = await requirePendingSso(qq, nowMs, reply);
       if (!pending) return;
-      if (!pending.qrSession) {
+      const qrSession = pending.qrSession;
+      if (!qrSession) {
         await reply(`当前没有进行中的微信二维码会话，请先发送 ${trigger} sso qr。`);
+        return;
+      }
+      stopQrPoller(qq);
+      if (bindingQqs.has(qq)) {
+        await reply("正在完成微信绑定，请稍候片刻…");
         return;
       }
 
       if (typeof client.getWechatQrStatus === "function") {
-        const qrStatus = await client.getWechatQrStatus(pending.qrSession);
+        const qrStatus = await client.getWechatQrStatus(qrSession);
+        if (pendingSso.get(qq) !== pending || pending.qrSession?.scene !== qrSession.scene) {
+          return;
+        }
         if (!qrStatus?.ok) {
           await reply(
             `查询微信二维码状态失败（${qrStatus?.code ?? "ERR"}）：${qrStatus?.message || "请稍后重试或发送 " + trigger + " sso refresh"}`,
@@ -547,39 +850,33 @@ export function createCommandHandler({
           return;
         }
         const st = String(qrStatus.status ?? "UNKNOWN").toUpperCase();
-        pending.qrSession.status = st;
-        if (st === "SCANNED") {
+        qrSession.status = st;
+        if (QR_SCANNED_STATUSES.has(st)) {
           await reply(`已检测到扫码，请在微信中点击确认授权后再发送 ${trigger} sso bind。`);
           return;
         }
+        if (st === "PROCESSING") {
+          await reply(`正在校验微信绑定信息，请稍候片刻后再发送 ${trigger} bind。`);
+          return;
+        }
         if (QR_WAIT_STATUSES.has(st)) {
-          await reply(`尚未检测到微信扫码（状态：${st}），请先扫码确认后再发送 ${trigger} sso bind。`);
+          await reply(`尚未检测到微信扫码（状态：${st}），请先扫码确认后再发送 ${trigger} bind。`);
+          return;
+        }
+        if (QR_CONSUMED_STATUSES.has(st)) {
+          pending.qrSession = null;
+          pending.hadQr = true;
+          await reply(`微信二维码已被使用，若尚未完成登录请发送 ${trigger} sso done 或重新发 ${trigger} refresh。`);
           return;
         }
         if (QR_EXPIRED_STATUSES.has(st)) {
+          pending.hadQr = true;
           await reply(`微信二维码已失效（状态：${st}），请发送 ${trigger} sso refresh 重新生成。`);
           return;
         }
       }
 
-      const bound = await client.bindPhoneQr(pending.attempt, pending.qrSession);
-      if (bound?.account) {
-        const { record, savedCas } = await saveSsoAccount(qq, bound.account, nowMs);
-        const casNote = savedCas ? "（含加密保存的 CAS 凭据，用于自动续期）" : "";
-        await reply(
-          `厦小智（fxz.cmfj-ai.com）微信扫码绑定并登录成功！会话已加密保存${casNote}，每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。`,
-        );
-        return;
-      }
-      if (bound?.ok) {
-        await reply(
-          `微信绑定已提交（状态：${bound.status || "RESULT_READY"}），请稍候发送 ${trigger} sso done 领取会话。`,
-        );
-        return;
-      }
-      await reply(
-        `微信绑定尚未完成（${bound?.status || bound?.code || "ERR"}）：${bound?.message || `请确认已在微信中授权后重试 ${trigger} sso bind`}`,
-      );
+      await executeBindQr(qq, pending, qrSession, now(), reply, { isAuto: false });
       return;
     }
 
@@ -636,10 +933,11 @@ export function createCommandHandler({
       pending.bindSms.attempts += 1;
       const res = await client.bindPhoneSms(pending.attempt, pending.bindSms.phone, code);
       if (res?.account) {
-        const { record, savedCas } = await saveSsoAccount(qq, res.account, nowMs);
+        const { record, savedCas, checkinLine } = await saveSsoAccount(qq, res.account, nowMs);
         const casNote = savedCas ? "，并已加密保存 CAS 凭据" : "";
+        const suffix = checkinLine ? `\n${checkinLine}` : "";
         await reply(
-          `厦小智（fxz.cmfj-ai.com）手机号绑定并登录成功！会话已加密保存（未保存手机号${casNote}），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。`,
+          `厦小智（fxz.cmfj-ai.com）手机号绑定并登录成功！会话已加密保存（未保存手机号${casNote}），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。${suffix}`,
         );
         return;
       }
@@ -672,6 +970,7 @@ export function createCommandHandler({
       return;
     }
 
+    stopQrPoller(qq);
     const prev = pendingSso.get(qq);
     if (prev) {
       pendingSso.delete(qq);
@@ -766,10 +1065,13 @@ export function createCommandHandler({
 
     pendingSms.delete(qq);
     const existing = await store.getAccount(qq);
+    const existedBefore = Boolean(existing);
     const record = buildAccountRecord(qq, res.account, existing, defaultTenantId, nowMs);
     await store.saveAccount(qq, record);
+    const checkinLine = await maybeRunFirstBindCheckin({ qq, existedBefore, record, nowMs });
+    const suffix = checkinLine ? `\n${checkinLine}` : "";
     await reply(
-      `厦小智（fxz.cmfj-ai.com）登录成功！会话已加密保存（未保存手机号），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。`,
+      `厦小智（fxz.cmfj-ai.com）登录成功！会话已加密保存（未保存手机号），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。${suffix}`,
     );
   }
 
@@ -826,14 +1128,13 @@ export function createCommandHandler({
     );
   }
 
-  async function handleLoginPwd(qq, cleaned, nowMs, reply) {
-    const parsed = parseLoginPwdArgs(cleaned, trigger);
+  async function handleLoginPwd(qq, cleaned, nowMs, reply, commandWord = "loginpwd") {
+    const parsed = parseLoginPwdArgs(cleaned, trigger, commandWord);
     if (!parsed) {
       await reply(
         [
-          `用法：${trigger} loginpwd <学工号> <密码>`,
-          "凭据将使用 AES-256-GCM 加密保存在本地以支持会话自动续期；支持包含空格的密码。",
-          `如不希望保存密码，请改用 ${trigger} sso 进行浏览器登录。`,
+          `用法：${trigger} login <学工号> <密码>（推荐，AES-256-GCM 加密保存以支持自动续期）`,
+          `或发送 ${trigger} login sso（免存密码，浏览器完成授权）`,
         ].join("\n"),
       );
       return;
@@ -841,7 +1142,7 @@ export function createCommandHandler({
 
     const { studentId, password } = parsed;
     if (!/^[A-Za-z0-9]+$/.test(studentId) || !password) {
-      await reply(`参数格式无效。用法：${trigger} loginpwd <学工号> <密码>（学工号仅含 ASCII 字母或数字，密码不能为空）。`);
+      await reply(`参数格式无效。用法：${trigger} login <学工号> <密码>（学工号仅含 ASCII 字母或数字，密码不能为空）。`);
       return;
     }
 
@@ -866,14 +1167,14 @@ export function createCommandHandler({
         pendingSso.delete(qq);
         await client.cancelEnterpriseSso(prev.attempt).catch(() => {});
       }
-      const { record } = await saveSsoAccount(qq, res.account, nowMs, casCreds);
-      await reply(
-        [
-          "厦小智（fxz.cmfj-ai.com）CAS 登录成功！",
-          `会话与 CAS 凭据已加密保存（AES-256-GCM，0600），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。`,
-          `建议立即撤回上方包含密码的私聊消息；发送 ${trigger} clearpwd 可随时仅清除 CAS 凭据，${trigger} logout 可清除全部数据。`,
-        ].join("\n"),
-      );
+      const { record, checkinLine } = await saveSsoAccount(qq, res.account, nowMs, casCreds);
+      const lines = [
+        "厦小智（fxz.cmfj-ai.com）CAS 登录成功！",
+        `会话与 CAS 凭据已加密保存（AES-256-GCM，0600），每日自动签到已${record.autoCheckin ? "开启" : "关闭"}。`,
+        `建议立即撤回上方包含密码的私聊消息；发送 ${trigger} logout 可清除全部数据（${trigger} clearpwd 可仅清除 CAS 凭据）。`,
+      ];
+      if (checkinLine) lines.push(checkinLine);
+      await reply(lines.join("\n"));
       return;
     }
 
@@ -900,6 +1201,7 @@ export function createCommandHandler({
       let ttlText = "";
       try {
         const qrRes = await client.startPhoneQr(res.attempt);
+        if (pendingSso.get(qq) !== pendingEntry) return;
         const b64 = qrRes?.ok && qrRes.qr?.scene ? cleanBase64Image(qrRes.qr.qrCodeBase64) : "";
         if (b64) {
           pendingEntry.qrSession = {
@@ -918,16 +1220,18 @@ export function createCommandHandler({
           [
             qrLine,
             `已完成厦大统一身份认证，首次使用需绑定手机号（二维码${ttlText}内有效）。`,
-            `请使用微信扫描上方二维码并确认授权，随后发送 ${trigger} sso bind 完成绑定（过期可用 ${trigger} sso refresh）。`,
-            `中国移动号码也可改用 ${trigger} sso sms <手机号>；取消请发送 ${trigger} sso cancel。`,
+            `请使用微信扫描上方二维码并确认授权，确认后会自动完成绑定（如未自动完成可手动发送 ${trigger} bind）。`,
             "绑定完成前 CAS 凭据仅暂存内存，不会写入磁盘；建议撤回上方包含密码的消息。",
           ].join("\n"),
         );
+        if (pendingSso.get(qq) === pendingEntry && pendingEntry.qrSession) {
+          startQrPoller(qq, pendingEntry, pendingEntry.qrSession, reply);
+        }
       } else {
         await reply(
           [
             "已完成厦大统一身份认证，首次使用需绑定手机号（自动拉取二维码失败）。",
-            `请发送 ${trigger} sso qr 获取微信扫码绑定二维码，扫码后发送 ${trigger} sso bind；中国移动号码也可使用 ${trigger} sso sms <手机号>。`,
+            `请稍后发送 ${trigger} qr 重试微信扫码（如未自动完成可手动发 ${trigger} bind）；中国移动号码也可作为备选发送 ${trigger} sso sms <手机号>。`,
             "绑定完成前 CAS 凭据仅暂存内存，不会写入磁盘；建议撤回上方包含密码的消息。",
           ].join("\n"),
         );
@@ -937,7 +1241,7 @@ export function createCommandHandler({
 
     if (status === "CAPTCHA_REQUIRED") {
       await reply(
-        `统一身份认证触发了验证码或二次验证（未保存密码）。请改用 ${trigger} sso 在浏览器中完成登录。`,
+        `统一身份认证触发了验证码或二次验证（未保存密码）。请改用 ${trigger} login sso 在浏览器中完成登录。`,
       );
       return;
     }
@@ -947,6 +1251,54 @@ export function createCommandHandler({
       [studentId, password],
     );
     await reply(`厦大 CAS 登录失败（未保存密码）：${safeMsg}`);
+  }
+
+  async function handleLogin(qq, cleaned, parts, nowMs, reply) {
+    const loginUsage = () =>
+      reply(
+        [
+          `请发送 ${trigger} login <学工号> <密码>（推荐，支持自动续期与首次自动发微信二维码）`,
+          `或发送 ${trigger} login sso（免存密码，浏览器完成授权）`,
+        ].join("\n"),
+      );
+
+    if (parts.length === 2) {
+      await loginUsage();
+      return;
+    }
+
+    const firstArg = parts[2] ?? "";
+    if (firstArg === "sso") {
+      await handleSso(qq, parts[3] ?? "", parts[4] ?? "", nowMs, reply);
+      return;
+    }
+
+    if (parts.length >= 4) {
+      await handleLoginPwd(qq, cleaned, nowMs, reply, "login");
+      return;
+    }
+
+    // Exactly 1 token after /xxz login
+    const pending = pendingSso.get(qq);
+    const hasActiveSso = Boolean(pending && pending.expiresAt > nowMs);
+    if (firstArg === "done" || firstArg === "cancel") {
+      await handleSso(qq, firstArg, "", nowMs, reply);
+      return;
+    }
+    if (firstArg === "qr" || firstArg === "refresh" || firstArg === "bind") {
+      await handleSso(qq, firstArg, "", nowMs, reply);
+      return;
+    }
+    if (hasActiveSso) {
+      await handleSso(qq, "done", firstArg, nowMs, reply);
+      return;
+    }
+    const unescaped = unescapeCqText(firstArg);
+    if (unescaped.includes("://") || unescaped.includes("completion=")) {
+      await reply(`没有有效或未过期的 SSO 登录会话，请重新发送 ${trigger} login sso。`);
+      return;
+    }
+    await loginUsage();
   }
 
   async function handleClearPwd(qq, reply) {
@@ -965,6 +1317,7 @@ export function createCommandHandler({
   }
 
   async function handleLogout(qq, reply) {
+    stopQrPoller(qq);
     pendingSms.delete(qq);
     const pending = pendingSso.get(qq);
     if (pending) {
@@ -979,7 +1332,7 @@ export function createCommandHandler({
     );
   }
 
-  return async function handleMessage({ messageType, userId, groupId, rawMessage, reply }) {
+  async function handleMessage({ messageType, userId, groupId, rawMessage, reply }) {
     const cleaned = stripCqCodes(rawMessage);
     if (!cleaned) return;
 
@@ -1022,8 +1375,16 @@ export function createCommandHandler({
         await handleClearPwd(qq, reply);
         return;
       case "login":
+        await handleLogin(qq, cleaned, parts, nowMs, reply);
+        return;
       case "sso":
         await handleSso(qq, parts[2] ?? "", parts[3] ?? "", nowMs, reply);
+        return;
+      case "qr":
+      case "refresh":
+      case "bind":
+      case "cancel":
+        await handleSso(qq, sub, parts[2] ?? "", nowMs, reply);
         return;
       case "sms":
         await handleSms(qq, parts[2] ?? "", nowMs, reply);
@@ -1037,6 +1398,7 @@ export function createCommandHandler({
       case "off":
         await handleToggle(qq, false, reply);
         return;
+      case "sign":
       case "checkin":
         await handleCheckin(qq, nowMs, reply);
         return;
@@ -1055,5 +1417,9 @@ export function createCommandHandler({
       default:
         await reply(`不支持该子命令，请发送 ${trigger} help 查看可用命令。`);
     }
-  };
+  }
+
+  handleMessage.close = disposeAllPollers;
+  handleMessage.dispose = disposeAllPollers;
+  return handleMessage;
 }

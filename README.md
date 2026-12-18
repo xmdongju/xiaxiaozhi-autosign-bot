@@ -10,7 +10,7 @@
 
 **能做什么：**
 - **多人独立自动签到**：任何人都能私聊机器人绑定自己的厦小智账号（没有“仅管理员可用”的门槛），按 `Asia/Shanghai` 时区每天定时签到（默认 `08:10`，带随机抖动），账号之间完全隔离。
-- **群里发脱敏战报**：签到完成后可自动把结果发到指定 QQ 群，群友也能随时发 `/xxz checkin` 或 `/xxz report` 查看今日汇总——只显示脱敏后的 QQ 号（如 `123***89`），绝不露手机号、学号或 Token。
+- **群里发脱敏战报**：签到完成后可自动把结果发到指定 QQ 群（若未配置 `CHECKIN_NOTIFY_GROUPS`，则改为私聊发给每位参与签到的用户）；群友也能随时发 `/xxz` 或 `/xxz sign` 查看今日汇总——只显示脱敏后的 QQ 号（如 `123***89`），绝不露手机号、学号或 Token。
 - **私聊查状态与管理**：查看活动算力余额、今日签到资格、本月 Token 用量、会话有效期、开关自动签到，以及（如果你自己买了航研个人付费包）获取官方直连地址和凭证。
 - **可选的本机代理插件**：仓库里的 `plugins/local-proxy/` 是一个**完全独立、默认不打包进 Docker 镜像**的小插件，方便你在自己电脑上把厦小智封装成 OpenAI 兼容接口（`http://127.0.0.1:18540/v1`）。
 
@@ -85,7 +85,16 @@ xiaxiaozhi-autosign-bot/
 3. **什么时候需要校园网 VPN / SOCKS5，什么时候不需要？**
    - **`fxz.cmfj-ai.com`（厦小智）和 `ai.soho.komect.com`（航研）**：公网直接能连，**不需要**校园网代理。日常签到、查余额、发短信、拉微信二维码、领 SSO 回调都是直连的。
    - **只用 `/xxz sso` 浏览器登录**：登录跳转是在**用户自己的浏览器**里完成的，服务器通常也不需要校园网代理（用户自己在手机/电脑上能打开 `ids.xmu.edu.cn` 就行）。
-   - **用 `/xxz loginpwd`（或需要服务器自动静默续期）**：服务器本身会去访问 `ids.xmu.edu.cn`。如果你的服务器在公网直接能打开 `ids.xmu.edu.cn` 登录页，也不用配；**如果服务器被校园网策略拦住或你想统一走校内出口**，再配 `XMU_SOCKS5_PROXY` 或使用 `docker-compose.vpn.yml`。
+   - **用 `/xxz login <学工号> <密码>`（或需要服务器自动静默续期）**：服务器本身会去访问 `ids.xmu.edu.cn`。如果你的服务器在公网直接能打开 `ids.xmu.edu.cn` 登录页，也不用配；**如果服务器被校园网策略拦住或你想统一走校内出口**，再配 `XMU_SOCKS5_PROXY` 或使用 `docker-compose.vpn.yml`。
+
+> **重要提醒（部署前先测一下 `/fee-meter-service/` 连通性）**  
+> 部分云服务器或非福建地区的 IP 访问 `https://fxz.cmfj-ai.com/fee-meter-service/*` 时，会被上游 nginx 直接拦截并返回静态 **`HTTP 403`** 页面（同时 `/uni-interface-service/*` 的登录、微信二维码和绑定可能仍然正常，导致出现“**能登录绑定成功，但查余额和签到报 403**”的现象）。  
+> 部署前建议在目标主机先跑一行检查命令：
+> ```bash
+> curl -s -o /dev/null -w "%{http_code}\n" https://fxz.cmfj-ai.com/fee-meter-service/assistant/activity/power/config
+> ```
+> - 返回 **`401`**：网络可达、未被拦截（未携带凭据的正常鉴权提示），**可以正常部署使用**。
+> - 返回 **`403`**：当前出口 IP 被上游拦截。请改部署在允许访问的本地主机、校园网或福建地区节点，或联系平台管理员处理。
 
 ### 4.2 准备 `.env` 配置文件
 
@@ -207,91 +216,84 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 
 以下登录操作**全部必须在 QQ 私聊里发**，在群里发会被直接拦下并提醒你撤回。
 
-### 方式 1（最省事）：`/xxz loginpwd <学工号> <密码>`
+### 方式 1（最省事）：`/xxz login <学工号> <密码>`
 
 适合你自己部署、或者信任服务器管理员，且希望**会话过期时自动静默续期**（不用每隔几天重新点链接）的用户。
 
 1. 私聊发送：
    ```text
-   /xxz loginpwd 20250000000001 你的密码
+   /xxz login 20250000000001 你的密码
    ```
    - 支持密码里带空格（比如 `my  pass word`），也支持常见符号。
-2. 机器人会自动走厦大统一身份认证（CAS）：
+2. 机器人会自动走厦大统一身份认证（CAS），并**默认自动同意** `ids.xmu.edu.cn` 对厦小智的 OAuth 2.0 授权确认（后续自动续期同样如此；若希望手动在浏览器点确认，请用下方 `/xxz login sso`）：
    - **如果你以前绑定过厦小智**：直接登录成功，并把会话与 CAS 凭据一起加密保存。
-   - **如果你是第一次登录（尚未绑定手机号，状态 `NEED_PHONE`）**：机器人会**立刻发给你一张微信二维码**。用微信扫码点确认后，回一句 `/xxz sso bind` 就搞定！（二维码过期了发 `/xxz sso refresh`；移动号码也可以改发 `/xxz sso sms 138xxxxxxxx` + `/xxz sso code 123456`。）
+   - **如果你是第一次登录（尚未绑定手机号，状态 `NEED_PHONE`）**：机器人会**立刻发给你一张微信二维码**。用微信扫码点确认后，**机器人会自动轮询并完成绑定**（如未自动触发，可手动回 `/xxz bind`；二维码过期可重新登录或发 `/xxz refresh`）。
+   - **首次绑定成功后，机器人还会顺手帮你签一次今日签到**（如果顺手签到失败，不会影响已保存的绑定，稍后发 `/xxz sign` 重试即可）。
 3. **发完建议立刻撤回那条带密码的 QQ 消息**，虽然机器人不会记日志，但 QQ 自己的聊天记录里会留痕。
-4. 之后随时可以发：
-   - `/xxz clearpwd`：只删掉加密保存的 CAS 学工号、密码和统一身份认证会话票据（CAS TGC），保留当前的厦小智登录会话。
-   - `/xxz logout`：连同厦小智会话和全部 CAS 凭据一起清空。
+4. 之后随时可以发 `/xxz logout` 连同厦小智会话和全部 CAS 凭据一起清空（若只想清 CAS 凭据并保留会话，见下方兼容/高级指令中的 `/xxz clearpwd`）。
 
-### 方式 2（不想发密码 / 遇到验证码）：`/xxz sso` 浏览器登录
+### 方式 2（不想发密码 / 遇到验证码）：`/xxz login sso` 浏览器登录
 
-如果你不想把密码交给机器人，或者 `loginpwd` 触发了统一身份认证验证码，用这个：
+如果你不想把密码交给机器人，或者账密登录触发了统一身份认证验证码，用这个：
 
-1. 私聊发送 `/xxz sso`（或 `/xxz login`），机器人会给你一条授权链接（约 5 分钟有效）。
+1. 私聊发送 `/xxz login sso`，机器人会给你一条授权链接（约 5 分钟有效）。
 2. 在**同一个浏览器窗口**里打开它（不要中途换浏览器或切无痕，否则会丢掉 `fxz.cmfj-ai.com` 的回调 Cookie），完成厦大统一身份认证。
-3. 认证完后，私聊发送 `/xxz sso done`。
-   - **注意**：如果浏览器最后跳到了类似 `http://127.0.0.1:18530/api/desktop/auth/enterprise/oauth/relay?completion=...` 的“无法访问此网站”页面，**别慌，这是正常现象！** 直接把地址栏完整链接复制出来发给机器人：
-     ```text
-     /xxz sso done http://127.0.0.1:18530/.../relay?completion=...
-     ```
-     （机器人不会去连 `127.0.0.1`，也不会打印或回显你的令牌，只会安全提取 `completion` 参数。）
-4. 如果提示首次需要绑定，继续发 `/xxz sso qr` 扫码 -> `/xxz sso bind`（或移动号 `/xxz sso sms` -> `/xxz sso code`）。想放弃随时发 `/xxz sso cancel`。
-
-### 方式 3（可选）：中国移动短信直接登录
-
-如果你的中国移动号码**已经**绑定过厦小智，也可以直接：
-
-```text
-/xxz sms 138xxxxxxxx
-/xxz code 123456
-```
-
-手机号只在内存里暂存 5 分钟，登录成功（或连续输错 3 次）后立刻抹掉，绝不写磁盘。
+3. 认证完后，如果浏览器最后跳到了类似 `http://127.0.0.1:18530/api/desktop/auth/enterprise/oauth/relay?completion=...` 的“无法访问此网站”页面，**别慌，这是正常现象！** 直接把地址栏完整链接复制出来发给机器人：
+   ```text
+   /xxz login http://127.0.0.1:18530/.../relay?completion=...
+   ```
+   （机器人不会去连 `127.0.0.1`，也不会打印或回显你的令牌，只会安全提取 `completion` 参数。）
+4. 如果提示首次需要绑定，按提示用微信扫码确认即可自动完成绑定（首次绑定同样会顺手帮你签一次今日签到）。
 
 > **两条最容易踩坑的醒目提示：**
-> 1. **非中国移动号码（电信 / 联通）必须用微信扫码绑定！** 厦小智官方短信接口**只支持中国移动号**。电信/联通发短信收到报错 `40109`（非移动号码请微信扫码绑定/登录）或 `104102`（当前仅支持中国移动手机号使用）**属于正常现象**，直接用 `/xxz sso qr`（或在 `loginpwd` 自动发出的二维码上扫码）即可。
+> 1. **非中国移动号码（电信 / 联通）必须用微信扫码绑定！** 厦小智官方短信接口**只支持中国移动号**。电信/联通发短信收到报错 `40109`（非移动号码请微信扫码绑定/登录）或 `104102`（当前仅支持中国移动手机号使用）**属于正常现象**，直接用微信扫码即可。
 > 2. **打不开 `fxz.cmfj-ai.com` 怎么办？** 如果你的手机或电脑开了代理/梯子导致 `fxz.cmfj-ai.com` 报错、超时或白屏，请把 `fxz.cmfj-ai.com` 设为**直连（DIRECT）**，或者切到手机流量打开。
 
 ---
 
 ## 6. 指令速查表
 
-命令前缀默认为 `/`，可通过 `COMMAND_PREFIX` 修改。**所有子命令严格为小写 ASCII（没有中文别名）**，消息里的 `@机器人` 等 CQ 码会自动剥离。
+命令前缀默认为 `/`，可通过 `COMMAND_PREFIX` 修改。**所有子命令严格为小写 ASCII（没有中文别名）**，消息里的 `@机器人` 等 CQ 码会自动剥离。日常只需要记住 **6 个主命令**：
 
 ### 群聊指令（仅安全命令）
 
 | 指令 | 说明 | 隐私说明 |
 | --- | --- | --- |
-| `/xxz checkin` | 查看今日签到汇总（**不会**在群里触发签到） | 仅显示脱敏 QQ 号与状态/额度 |
-| `/xxz report` | 同上，查看今日签到汇总 | 仅显示脱敏 QQ 号与状态/额度 |
+| `/xxz` 或 `/xxz sign` | 立即查看今日签到汇总（**不会**在群里触发签到） | 仅显示脱敏 QQ 号与状态/额度 |
 | `/xxz help` | 显示群聊帮助 | 无敏感信息 |
 
-> 在群里发送任何其他敏感指令（包括 `/xxz`、`/xxz loginpwd`、`/xxz clearpwd`、`/xxz login`、`/xxz sso ...`、`/xxz sms ...`、`/xxz code ...`、`/xxz status`、`/xxz on`、`/xxz off`、`/xxz logout`、`/xxz hangyan`），机器人都会**立刻拒绝并提示转私聊、尽快撤回**，且**不会把参数写进日志或回显到群里**。
+> 在群里发送任何敏感指令（包括 `/xxz login ...`、`/xxz on`、`/xxz off`、`/xxz logout`、`/xxz hangyan` 以及下方所有兼容/高级敏感指令），机器人都会**立刻拒绝并提示转私聊、尽快撤回**，且**不会把参数写进日志或回显到群里**。
 
-### 私聊指令
+### 私聊主命令（6 个）
 
 | 指令 | 说明 | 隐私说明 |
 | --- | --- | --- |
-| `/xxz` 或 `/xxz status` | 查看余额、累计领取/消耗、今日签到资格、本月 Token 用量、会话有效期与自动签到状态 | 仅回复本人 |
-| `/xxz loginpwd <学工号> <密码>` | 用厦大 CAS 账密登录并加密保存，支持含空格密码与自动续期；首次未绑定自动发微信二维码 | AES-256-GCM 加密存盘；建议发完撤回；绝不记日志 |
-| `/xxz clearpwd` | 仅清除已保存的加密 CAS 学工号、密码与 CAS TGC，保留当前厦小智会话 | 同时清理内存中的待绑定 CAS 凭据 |
-| `/xxz login` 或 `/xxz sso` | 发起厦大企业 SSO 浏览器登录，返回授权链接 | **不保存密码** |
-| `/xxz sso done [回调链接或令牌]` | 浏览器完成授权后领取会话；若含 `completion` 参数可一并粘贴 | `completion` 绝不记日志、不回显 |
-| `/xxz sso qr` | 获取微信扫码绑定二维码（非移动推荐） | 二维码会话仅存内存，不落盘 |
-| `/xxz sso refresh` | 刷新当前微信绑定二维码 | 仅更新内存会话 |
-| `/xxz sso bind` | 在微信确认扫码后完成绑定并保存会话 | 若由 `loginpwd` 发起，绑定成功后才合并保存加密 CAS 凭据 |
-| `/xxz sso sms <手机号>` | 发送 SSO 绑定短信验证码（**仅中国移动**） | 手机号仅存内存，不落盘、不记日志 |
-| `/xxz sso code <6位数字>` | 提交 SSO 绑定短信验证码并完成登录 | 验证码不落盘、不记日志，最多重试 3 次 |
-| `/xxz sso cancel` | 取消进行中的 SSO 登录 | 清理内存中全部临时状态 |
-| `/xxz sms <手机号>` | 直接短信登录：发送验证码（**仅中国移动**） | 手机号仅存内存（5 分钟 TTL） |
-| `/xxz code <6位数字>` | 直接短信登录：提交验证码 | 不保存手机号，最多重试 3 次 |
-| `/xxz checkin` | 立即为**自己**执行一次签到 | 记录脱敏审计日志 |
-| `/xxz report` | 查看今日脱敏签到汇总 | 仅显示脱敏 QQ 号 |
+| `/xxz` | 查看余额、累计领取/消耗、今日签到资格、本月 Token 用量、会话有效期与自动签到状态（未绑定时提示 `/xxz login`） | 仅回复本人 |
+| `/xxz login` | 登录绑定：支持 `/xxz login <学工号> <密码>`（含空格密码、自动续期、首次自动发微信二维码）、`/xxz login sso`（浏览器免存密码）、`/xxz login <回调链接或令牌>`；直接发 `/xxz login` 查看简短用法 | AES-256-GCM 加密存盘；建议发完撤回；绝不记日志 |
+| `/xxz sign` | 立即为**自己**执行一次签到 | 记录脱敏审计日志 |
 | `/xxz on` / `/xxz off` | 开启或关闭每日自动签到 | 仅影响本人账号 |
-| `/xxz hangyan` | 获取航研个人付费包直连地址（`https://ai.soho.komect.com/ai/llm/gw/v1`）与个人 API Key | **不经 VPS 代理**，切勿转发群聊 |
 | `/xxz logout` | 删除本地加密保存的厦小智会话与**全部** CAS 凭据，并清理临时状态 | 彻底删除该 QQ 的加密记录 |
-| `/xxz help` | 显示私聊命令列表 | 无敏感信息 |
+| `/xxz hangyan` | 获取航研个人付费包直连地址（`https://ai.soho.komect.com/ai/llm/gw/v1`）与个人 API Key | **不经 VPS 代理**，切勿转发群聊 |
+
+<details>
+<summary>兼容旧指令与高级备用指令（均向后兼容保留）</summary>
+
+以下旧版与兜底指令依然可用，但不再在主帮助里刷屏；除 `checkin`、`report` 外均**仅限私聊**：
+
+- `/xxz status`：等同私聊 `/xxz`
+- `/xxz checkin` / `/xxz report`：群聊查看今日脱敏汇总；私聊 `checkin` 签到、`report` 查看汇总
+- `/xxz loginpwd <学工号> <密码>`：等同 `/xxz login <学工号> <密码>`
+- `/xxz clearpwd`：仅清除已保存的加密 CAS 学工号、密码与 CAS TGC（保留当前厦小智会话）
+- `/xxz sso`：等同 `/xxz login sso`
+- `/xxz sso done [回调链接或令牌]`：浏览器授权后手动领取会话
+- `/xxz sso qr` / `/xxz qr`：手动重新拉取微信扫码绑定二维码
+- `/xxz sso refresh` / `/xxz refresh`：刷新当前微信绑定二维码
+- `/xxz sso bind` / `/xxz bind`：自动轮询未触发时的手动绑定兜底
+- `/xxz sso cancel` / `/xxz cancel`：取消进行中的 SSO 登录
+- `/xxz sso sms <手机号>` + `/xxz sso code <6位数字>`：首次绑定时的中国移动短信兜底（手机号仅存内存，不落盘）
+- `/xxz sms <手机号>` + `/xxz code <6位数字>`：已绑定中国移动号码的直接短信登录（手机号仅存内存 5 分钟，最多重试 3 次）
+
+</details>
 
 ---
 
@@ -314,7 +316,7 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 | `CHECKIN_CRON_HOUR` | 否 | `8` | 每日自动签到的小时（`Asia/Shanghai`，`0–23`） |
 | `CHECKIN_CRON_MINUTE` | 否 | `10` | 每日自动签到的分钟（`Asia/Shanghai`，`0–59`） |
 | `CHECKIN_JITTER_SEC` | 否 | `300` | 多账号批量签到时，账号之间的最大随机等待秒数（`0–3600`） |
-| `CHECKIN_NOTIFY_GROUPS` | 否 | 空 | 逗号分隔的群号；每日批量签到有结果时自动推送脱敏汇总到这些群 |
+| `CHECKIN_NOTIFY_GROUPS` | 否 | 空 | 逗号分隔的群号；每日批量签到有结果时自动推送脱敏汇总到这些群；**留空时改为私聊（`send_private_msg`）将各自今日结果发给每位参与签到的用户** |
 | `XXZ_BASE_URL` | 否 | `https://fxz.cmfj-ai.com` | 厦小智上游地址（必须为 `https://`，不允许内嵌账号密码） |
 | `XXZ_TENANT_ID` | 否 | `10` | 默认企业租户 ID（`10` 为厦门大学） |
 | `XXZ_NETWORK_PROFILE` | 否 | `school` | 请求头 `X-FXZ-Network-Profile` 标识 |
@@ -370,18 +372,17 @@ docker compose exec xiaxiaozhi-bot node -e "fetch('http://127.0.0.1:8080/health'
 
 ## 10. 当前实测状态与已知限制
 
-截至 `v0.1.0`，下面是实事求是的验证进度表：
+截至 `v1.0.0`，下面是实事求是的验证进度表：
 
 | 模块 / 接口 | 当前状态 | 说明 |
 | --- | --- | --- |
-| `fxz.cmfj-ai.com` 公网直连 | **已实测通过** | 无需校园网代理即可访问 |
+| `fxz.cmfj-ai.com` 认证接口（`/uni-interface-service/*`） | **已实测通过** | 登录、企业 SSO 创建与微信扫码等接口可公网直连访问 |
 | `sms/send` 与 `login/check` RSA-PKCS1 加密 | **已实测通过** | 路径、字段与 1024-bit 公钥和官方 v1.6.17 桌面端一致 |
 | 非移动号码短信受限码（`40109` / `104102`） | **已实测通过** | 已映射到友好提示并引导转微信扫码 |
-| 企业 SSO（`tenantId=10`）创建、302 跳转至 `ids.xmu.edu.cn`、`POST /resume`、`POST /cancel` | **已实测通过** | 服务端自动返回 `CLOUD_HTTPS` 回调，无需开放本地 `18530` 或公网 webhook |
-| 微信扫码会话创建（`/wechat/qr/sessions`，`edition="SCHOOL"`、`brand="xia"`）与取消 | **已实测通过** | 已确认临时会话可正常创建并取消 |
-| SSO 回调后的 `POST /relay-resume`、`/result`、`/exchange`、`/claim` 与微信 `/bind-qr` 完整返回体 | **待单账号实测确认** | 字段已按前端源码对齐，待首次真实扫码绑定后进一步核验 `expiresAt` 等细节 |
-| 登录后 `fee-meter-service` 等微服务的 MAC 签名路径模式 | **待单账号实测确认** | 默认 `XXZ_MAC_MODE=auto`，首次遇到 `401` 会按服务前缀自动尝试 `full` / `stripped` |
-| `activity/power/*`、`token-accounts/getAccountInfo`、`hangyan/*` 与首次签到返回 | **待单账号实测确认** | 已按协议兼容常见字段名 |
+| 企业 SSO（`tenantId=10`）完整认证链路 | **已实测通过** | 已实测会话创建、`CLOUD_HTTPS` 回调（无需开放本地 `18530` 或公网 webhook）、`ids.xmu.edu.cn` 常规金智登录页（含隐藏 `dynamicCode`）、OAuth 2.0 授权自动同意、`callback/xmu`、`/relay-resume` 与 `NEED_PHONE` |
+| 微信扫码绑定（`/qr` `SCHOOL`/`xia`、`/status`、`POST /bind-qr`） | **已实测通过** | 上游虽标注 `image/png`，实际返回约 123 KB JPEG（已自动识别）；`POST /bind-qr` 成功返回全部 5 项凭据字段并已静态加密落盘 |
+| `/fee-meter-service/*`（配置、资格、余额、`gifts/receive` 签到）及 `tenantId="0"` 是否需经 `tenant/change` 切到 `"10"` | **待在允许访问的 IP 节点完成端到端实测** | 云服务器测试 IP 命中上游静态 `403`；本地/福建 IP 无凭据裸请求已确认返回正常 JSON `401`；协议与 MAC 签名已与官方 `1.6.17` 逐字节核对并通过单元测试 |
+| 可选独立插件 `plugins/local-proxy/`（`127.0.0.1:18540`，`local`/`hangyan`/`auto`） | **单测通过（Mock 上游）；`local` 模式待本机 Windows v1.6.17 实机复核** | 零外部依赖，与核心 Linux Docker 镜像完全隔离 |
 
 你可以随时用仓库内置的独立探针脚本 `scripts/smoke-step0.mjs`（`npm run smoke`）做安全自测——手机号、验证码和 `completion` 只接受环境变量，禁止传命令行参数：
 
@@ -440,6 +441,9 @@ npm run smoke -- --sso-cancel
 **Q8：怎么备份、迁移或彻底卸载？**  
 - **备份/迁移**：只需备份 `.env`（主要是 `XXZ_MASTER_KEY`）和 `data/` 目录（`accounts.enc.json`、`checkin-audit.json`）。迁到新机器时保持同一个 `XXZ_MASTER_KEY`，注意给 `data/` 设置 `chown 1000:1000`（Docker）或 `xxzbot:xxzbot`（systemd）。
 - **卸载**：Docker 版执行 `docker compose down` 后删除项目目录和 `./data`；systemd 版执行 `sudo systemctl disable --now xiaxiaozhi-autosign-bot`，删除 `/etc/systemd/system/xiaxiaozhi-autosign-bot.service` 和 `/opt/xiaxiaozhi-autosign-bot` 即可。
+
+**Q9：登录和微信扫码绑定都成功了，但发 `/xxz` 查余额或 `/xxz sign` 签到却报 `HTTP 403`？**  
+这通常不是密码、MAC 签名或配置问题，而是上游 nginx 对 `/fee-meter-service/*` 启用了源 IP 访问限制（部分云服务器或非福建地区 IP 会收到静态 `403` 页面，而 `/uni-interface-service/*` 登录接口仍放行）。在部署机器上运行第 4.1 节的 `curl` 预检命令：若返回 `403`，请将机器人部署到允许访问的本地主机、校园网或福建地区节点，或联系平台管理员；返回 `401` 才说明网络连通正常。
 
 ---
 

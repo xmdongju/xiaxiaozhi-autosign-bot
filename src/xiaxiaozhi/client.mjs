@@ -24,6 +24,16 @@ import { buildMacHeaders, servicePrefixOf } from "./mac.mjs";
 import { encryptPhoneForCheck, encryptPhoneForSms, validatePhone } from "./rsa.mjs";
 
 const NESTED_LOGIN_KEYS = ["user", "currentUser", "session", "auth", "tokenInfo", "loginResult", "credentials"];
+const ALL_AUTH_FAILURE_CODES = new Set([
+  ...AUTH_FAILURE_CODES,
+  "AUTH_FAILED",
+  "UC/AUTH_TOKEN_EXPIRED",
+  "UC/AUTH_TOKEN_INVALID",
+  "LOGIN_KICKED_OUT",
+  "KICKED_OUT",
+  "40301",
+  "40102",
+]);
 
 function isObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -122,7 +132,8 @@ function extractAccount(raw, fallbackTenantId, fallbackPhoneCipher = "") {
 
 function unwrapEnvelope(status, json, rawText) {
   if (!isObject(json)) {
-    const ok = status >= 200 && status < 300;
+    const rawTrimmed = String(rawText ?? "").trim();
+    const ok = status >= 200 && status < 300 && (json !== null || rawTrimmed === "");
     return {
       ok,
       status,
@@ -132,14 +143,30 @@ function unwrapEnvelope(status, json, rawText) {
       authExpired: status === 401,
     };
   }
-  const hasCode = "code" in json;
-  const code = hasCode ? String(json.code ?? "").trim() : String(status);
-  const upper = code.toUpperCase();
+  const hasCodeKey = Object.prototype.hasOwnProperty.call(json, "code");
+  const rawCode = hasCodeKey && json.code !== null && json.code !== undefined ? String(json.code).trim() : "";
+  const hasNonEmptyCode = rawCode.length > 0;
+  const code = hasNonEmptyCode ? rawCode : hasCodeKey ? "" : String(status);
+  const upper = rawCode.toUpperCase();
   const message = String(
     json.message ?? json.msg ?? (typeof json.error === "string" ? json.error : json.error?.message) ?? "",
   ).trim();
-  const authExpired = status === 401 || AUTH_FAILURE_CODES.has(upper);
-  const ok = !authExpired && status >= 200 && status < 300 && (!hasCode || SUCCESS_CODES.has(upper));
+  const hasExplicitError = Boolean(json.error) || json.success === false || json.ok === false;
+  const hasNonNullData =
+    Object.prototype.hasOwnProperty.call(json, "data") && json.data !== null && json.data !== undefined;
+  const authExpired = status === 401 || (hasNonEmptyCode && ALL_AUTH_FAILURE_CODES.has(upper));
+  let ok = false;
+  if (!authExpired && status >= 200 && status < 300 && !hasExplicitError) {
+    if (hasNonEmptyCode) {
+      ok = SUCCESS_CODES.has(upper);
+    } else if (hasCodeKey) {
+      // Blank/null `code` on HTTP 2xx: accept only when an explicit payload or success=true is present.
+      ok = hasNonNullData || json.success === true;
+    } else {
+      // Non-envelope JSON object on HTTP 2xx with no explicit error marker.
+      ok = true;
+    }
+  }
   const data = "data" in json ? json.data : json;
   return {
     ok,
@@ -178,6 +205,80 @@ function classifyGiftReason(rawReason, rawMessage = "") {
     return { outcome: "skipped", message: "当前账号暂不可参与该活动。" };
   }
   return null;
+}
+
+function normalizeQrBase64(raw) {
+  let text = String(raw ?? "").trim();
+  if (!text) return "";
+  text = text.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
+  text = text.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const rem = text.length % 4;
+  if (rem === 2) text += "==";
+  else if (rem === 3) text += "=";
+  return text;
+}
+
+function detectQrMimeType(b64, declaredMime = "") {
+  if (b64.startsWith("/9j/")) return "image/jpeg";
+  if (b64.startsWith("iVBOR")) return "image/png";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  const declared = String(declaredMime ?? "").trim().toLowerCase();
+  if (declared === "image/jpeg" || declared === "image/png" || declared === "image/webp") {
+    return declared;
+  }
+  return "application/octet-stream";
+}
+
+function parseQrSessionPayload(rawData) {
+  if (!isObject(rawData)) return null;
+  const nested = isObject(rawData.qrSession)
+    ? rawData.qrSession
+    : isObject(rawData.qr)
+      ? rawData.qr
+      : rawData;
+  const scene = String(nested.scene ?? rawData.scene ?? "").trim();
+  if (!scene) return null;
+  const pollToken = String(nested.pollToken ?? nested.poll_token ?? rawData.pollToken ?? "").trim();
+  const rawImage =
+    nested.qrCodeBase64 ??
+    nested.qr_code_base64 ??
+    nested.qrBase64 ??
+    nested.qrCode ??
+    nested.imageBase64 ??
+    nested.qrCodeImage ??
+    rawData.qrCodeBase64 ??
+    rawData.qr_code_base64 ??
+    rawData.qrBase64 ??
+    rawData.qrCode ??
+    rawData.imageBase64 ??
+    rawData.qrCodeImage ??
+    "";
+  const qrCodeBase64 = normalizeQrBase64(rawImage);
+  const mimeType = detectQrMimeType(qrCodeBase64, nested.mimeType ?? nested.mime_type ?? rawData.mimeType);
+  return {
+    scene,
+    pollToken,
+    qrCodeBase64,
+    mimeType,
+    status: String(nested.status ?? rawData.status ?? "WAITING").trim().toUpperCase() || "WAITING",
+    expiresAt: nested.expiresAt ?? nested.expires_at ?? rawData.expiresAt,
+  };
+}
+
+function sanitizeWarnMessage(msg, extraSecrets = []) {
+  return redactText(String(msg ?? ""), extraSecrets)
+    .replace(/\d/g, "*")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+function sanitizeDataKeys(data) {
+  if (!isObject(data)) return [];
+  return Object.keys(data)
+    .slice(0, 20)
+    .map((k) => String(k).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40))
+    .filter(Boolean);
 }
 
 function normalizeHangyanBaseUrl(raw) {
@@ -245,7 +346,10 @@ export function createXxzClient({
       const rawText = await response.text();
       const json = parseJsonSafe(rawText);
       const env = unwrapEnvelope(response.status, json, rawText);
-      if (response.headers.get("x-fxz-auth-failure")) env.authExpired = true;
+      if (response.headers.get("x-fxz-auth-failure")) {
+        env.authExpired = true;
+        env.ok = false;
+      }
       return env;
     } catch (error) {
       const msg = error?.name === "TimeoutError" ? "请求超时，请稍后重试。" : `网络请求失败：${redactText(error?.message || "unknown")}`;
@@ -291,23 +395,49 @@ export function createXxzClient({
         bodyObj,
       });
 
+    const cleanPath = String(apiPath ?? "").split("?")[0];
+    const extraSecrets = [account?.accessToken, account?.macKey, account?.phoneCipher, account?.uid, account?.qq];
+    const logMacFailure = (resp, stripPrefix) => {
+      logger?.warn?.("xxz mac request failed", {
+        path: cleanPath,
+        macMode: stripPrefix ? "stripped" : "full",
+        status: resp.status,
+        code: resp.code || "(blank)",
+        message: sanitizeWarnMessage(resp.message, extraSecrets),
+        dataKeys: sanitizeDataKeys(resp.data),
+        hasToken: Boolean(account?.accessToken),
+        hasMacKey: Boolean(account?.macKey),
+        hasPhoneCipher: Boolean(account?.phoneCipher),
+        authExpired: Boolean(resp.authExpired),
+      });
+    };
+
     const firstStrip = initialStripFor(apiPath);
     let res = await sendWith(firstStrip);
-    if (mode === "auto" && prefix && !stripByPrefix.has(prefix)) {
-      if (res.authExpired) {
-        const alt = await sendWith(!firstStrip);
-        if (!alt.authExpired) {
-          stripByPrefix.set(prefix, !firstStrip);
-          logger?.info?.("xxz mac signing mode selected", {
-            service: prefix,
-            mode: !firstStrip ? "stripped" : "full",
-          });
-          res = alt;
-        }
-      } else if (res.status !== 0) {
-        stripByPrefix.set(prefix, firstStrip);
-      }
+    if (res.ok) {
+      if (mode === "auto" && prefix) stripByPrefix.set(prefix, firstStrip);
+      return res;
     }
+
+    if (mode === "auto" && prefix && res.status !== 0) {
+      const alt = await sendWith(!firstStrip);
+      if (alt.ok) {
+        stripByPrefix.set(prefix, !firstStrip);
+        logger?.info?.("xxz mac signing mode selected", {
+          service: prefix,
+          mode: !firstStrip ? "stripped" : "full",
+        });
+        return alt;
+      }
+      logMacFailure(res, firstStrip);
+      logMacFailure(alt, !firstStrip);
+      if (res.authExpired && !alt.authExpired && alt.status !== 0) {
+        return alt;
+      }
+      return res;
+    }
+
+    logMacFailure(res, firstStrip);
     return res;
   }
 
@@ -599,21 +729,15 @@ export function createXxzClient({
           consent: { agreed: true, confirmedAt: new Date(nowImpl()).toISOString() },
         },
       });
-      if (!res.ok || !isObject(res.data) || !res.data.scene) {
+      const qr = res.ok ? parseQrSessionPayload(res.data) : null;
+      if (!qr) {
         return { ok: false, code: res.code, message: res.message || "生成微信绑定二维码失败。" };
       }
       return {
         ok: true,
         code: res.code,
         message: res.message || "二维码创建成功。",
-        qr: {
-          scene: String(res.data.scene),
-          pollToken: String(res.data.pollToken ?? ""),
-          qrCodeBase64: String(res.data.qrCodeBase64 ?? ""),
-          mimeType: String(res.data.mimeType ?? "image/png"),
-          status: String(res.data.status ?? "WAITING"),
-          expiresAt: res.data.expiresAt,
-        },
+        qr,
       };
     },
 
@@ -630,21 +754,15 @@ export function createXxzClient({
         }),
         bodyObj: { scene: qrSession.scene, pollToken: qrSession.pollToken },
       });
-      if (!res.ok || !isObject(res.data) || !res.data.scene) {
+      const qr = res.ok ? parseQrSessionPayload(res.data) : null;
+      if (!qr) {
         return { ok: false, code: res.code, message: res.message || "刷新微信绑定二维码失败。" };
       }
       return {
         ok: true,
         code: res.code,
         message: res.message || "二维码已刷新。",
-        qr: {
-          scene: String(res.data.scene),
-          pollToken: String(res.data.pollToken ?? ""),
-          qrCodeBase64: String(res.data.qrCodeBase64 ?? ""),
-          mimeType: String(res.data.mimeType ?? "image/png"),
-          status: String(res.data.status ?? "WAITING"),
-          expiresAt: res.data.expiresAt,
-        },
+        qr,
       };
     },
 

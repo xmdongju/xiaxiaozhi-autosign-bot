@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createCommandHandler } from "../src/commands.mjs";
+import { runScheduledCheckin } from "../src/index.mjs";
 import { CAS_TGC_FIELD } from "../src/xiaxiaozhi/cas.mjs";
 
 const SYNTH_CMCC_PHONE = ["138", "0000", "0001"].join("");
@@ -268,6 +269,7 @@ function makeHarness(overrides = {}) {
     client,
     logger,
     now: () => clock,
+    ...(overrides.qrPollIntervalMs !== undefined ? { qrPollIntervalMs: overrides.qrPollIntervalMs } : {}),
     maskQq: mockMaskQq,
     shanghaiDateKey: () => "2026-12-18",
     runCheckinForAccount,
@@ -275,11 +277,16 @@ function makeHarness(overrides = {}) {
       `REPORT ${dateStr}: ${entries.map((e) => `${e.qqMasked}=${e.status}`).join(", ") || "empty"}`,
   });
 
+  const allReplies = [];
+
   async function send(msg) {
     const replies = [];
     await handler({
       ...msg,
-      reply: async (text) => replies.push(text),
+      reply: async (text) => {
+        replies.push(text);
+        allReplies.push(text);
+      },
     });
     return replies;
   }
@@ -288,9 +295,13 @@ function makeHarness(overrides = {}) {
     store,
     logs,
     calls,
+    allReplies,
     send,
     advance(ms) {
       clock += ms;
+    },
+    close() {
+      handler.close();
     },
   };
 }
@@ -299,11 +310,12 @@ describe("createCommandHandler (group chat)", () => {
   it("redirects sensitive subcommands to DM without logging arguments", async () => {
     const h = makeHarness();
     const sensitive = [
-      "/xxz",
       `/xxz sms ${SYNTH_CMCC_PHONE}`,
       "/xxz code 654321",
       "/xxz login",
+      "/xxz login SYN20260099 top secret pwd",
       "/xxz sso",
+      "/xxz cancel",
       "/xxz status",
       "/xxz on",
       "/xxz off",
@@ -459,8 +471,8 @@ describe("createCommandHandler (private chat)", () => {
       },
     });
 
-    // Start + cancel
-    const start1 = await h.send({ messageType: "private", userId: "10002", rawMessage: "/xxz login" });
+    // Start + cancel via /xxz login sso
+    const start1 = await h.send({ messageType: "private", userId: "10002", rawMessage: "/xxz login sso" });
     assert.match(start1[0], /https:\/\/fxz\.cmfj-ai\.com\/oauth\/start\/att_1/);
     const cancel1 = await h.send({ messageType: "private", userId: "10002", rawMessage: "/xxz sso cancel" });
     assert.match(cancel1[0], /已取消/);
@@ -604,7 +616,7 @@ describe("createCommandHandler (private chat)", () => {
       },
     });
 
-    await h.send({ messageType: "private", userId: "10005", rawMessage: "/xxz login" });
+    await h.send({ messageType: "private", userId: "10005", rawMessage: "/xxz login sso" });
 
     // Start QR (strips data:image/png;base64, prefix)
     const rQr = await h.send({ messageType: "private", userId: "10005", rawMessage: "/xxz sso qr" });
@@ -872,7 +884,7 @@ describe("createCommandHandler (private chat)", () => {
       rawMessage: `/xxz loginpwd ${sid} ${pwd}`,
     });
     assert.match(rNeed[0], /\[CQ:image,file=base64:\/\/iVBORw0KGgo=\]/);
-    assert.match(rNeed[0], /\/xxz sso bind/);
+    assert.match(rNeed[0], /\/xxz bind/);
     assert.equal(rNeed[0].includes(pwd), false);
     assert.equal(rNeed[0].includes("tok_synthetic_tgc_np"), false);
     assert.equal(rNeed[0].includes("tok_synthetic_qr_cas_poll"), false);
@@ -898,7 +910,7 @@ describe("createCommandHandler (private chat)", () => {
       userId: "10011",
       rawMessage: `/xxz loginpwd ${sid} ${pwd}`,
     });
-    assert.match(rFallback[0], /\/xxz sso qr/);
+    assert.match(rFallback[0], /\/xxz qr/);
     assert.equal(rFallback[0].includes(pwd), false);
     assert.equal(await h.store.getAccount("10011"), null);
 
@@ -930,7 +942,7 @@ describe("createCommandHandler (private chat)", () => {
       rawMessage: `/xxz loginpwd ${sid} ${pwd}`,
     });
     assert.match(rCap[0], /验证码/);
-    assert.match(rCap[0], /\/xxz sso/);
+    assert.match(rCap[0], /\/xxz login sso/);
     assert.equal(await h.store.getAccount("10012"), null);
 
     mode = "AUTH_FAILED";
@@ -943,5 +955,476 @@ describe("createCommandHandler (private chat)", () => {
     assert.equal(rFail[0].includes(sid), false);
     assert.equal(rFail[0].includes(pwd), false);
     assert.equal(await h.store.getAccount("10012"), null);
+  });
+});
+
+function waitFor(predicate, timeoutMs = 2_000, stepMs = 10) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (predicate()) return resolve();
+      if (Date.now() - start > timeoutMs) {
+        return reject(new Error(`Timed out after ${timeoutMs}ms`));
+      }
+      setTimeout(tick, stepMs);
+    };
+    tick();
+  });
+}
+
+describe("createCommandHandler (WeChat QR auto-polling & short aliases)", () => {
+  it("auto-polls WAITING -> SCANNED/CONFIRMING (single hint) -> CONFIRMED and merges casCreds", async () => {
+    const sid = "SYN20260020";
+    const pwd = "auto poll pwd";
+    const seq = ["WAITING", "SCANNED", "CONFIRMING", "PROCESSING", "DELIVERING"];
+    let idx = 0;
+    const h = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async loginWithCas() {
+          return {
+            status: "NEED_PHONE",
+            attempt: {
+              attemptId: "att_auto_1",
+              attemptToken: "tok_synthetic_auto_att",
+              verifier: "ver_synthetic_auto",
+              state: "state_synthetic_auto",
+              authorizeUrl: "https://fxz.cmfj-ai.com/oauth/start/att_auto_1",
+              expiresAt: Date.parse("2026-12-18T00:35:00.000Z"),
+            },
+            [CAS_TGC_FIELD]: "tok_synthetic_tgc_auto",
+          };
+        },
+        async getWechatQrStatus(qrSession) {
+          h.calls.push({ fn: "getWechatQrStatus", scene: qrSession.scene });
+          const st = seq[Math.min(idx, seq.length - 1)];
+          idx += 1;
+          return { ok: true, code: "200", status: st };
+        },
+      },
+    });
+
+    try {
+      const rStart = await h.send({
+        messageType: "private",
+        userId: "10020",
+        rawMessage: `/xxz loginpwd ${sid} ${pwd}`,
+      });
+      assert.match(rStart[0], /\[CQ:image,file=base64:\/\/iVBORw0KGgo=\]/);
+      assert.match(rStart[0], /自动完成绑定/);
+
+      await waitFor(() => h.allReplies.some((t) => t.includes("微信扫码绑定并登录成功")));
+      const scannedHints = h.allReplies.filter((t) => t.includes("已扫码，请在微信中点击确认绑定"));
+      assert.equal(scannedHints.length, 1);
+
+      const bindCalls = h.calls.filter((c) => c.fn === "bindPhoneQr");
+      assert.equal(bindCalls.length, 1);
+      assert.equal(bindCalls[0].scene, "scene_synthetic_1");
+
+      const saved = await h.store.getAccount("10020");
+      assert.ok(saved);
+      assert.equal(saved.casStudentId, sid);
+      assert.equal(saved.casPassword, pwd);
+      assert.equal(saved[CAS_TGC_FIELD], "tok_synthetic_tgc_auto");
+
+      // Pending entry deleted
+      const rAfter = await h.send({ messageType: "private", userId: "10020", rawMessage: "/xxz sso done" });
+      assert.match(rAfter[0], /没有有效/);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("stops previous poller on cancel, refresh, and logout (0 bindPhoneQr for old scene)", async () => {
+    const h = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async getWechatQrStatus(qrSession) {
+          h.calls.push({ fn: "getWechatQrStatus", scene: qrSession.scene });
+          if (qrSession.scene === "scene_synthetic_2") {
+            return { ok: true, code: "200", status: "CONFIRMED" };
+          }
+          return { ok: true, code: "200", status: "WAITING" };
+        },
+      },
+    });
+
+    try {
+      // cancel
+      await h.send({ messageType: "private", userId: "10021", rawMessage: "/xxz sso" });
+      await h.send({ messageType: "private", userId: "10021", rawMessage: "/xxz sso qr" });
+      await h.send({ messageType: "private", userId: "10021", rawMessage: "/xxz sso cancel" });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr" && c.scene === "scene_synthetic_1").length, 0);
+
+      // logout
+      await h.send({ messageType: "private", userId: "10022", rawMessage: "/xxz sso" });
+      await h.send({ messageType: "private", userId: "10022", rawMessage: "/xxz sso qr" });
+      await h.send({ messageType: "private", userId: "10022", rawMessage: "/xxz logout" });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr" && c.scene === "scene_synthetic_1").length, 0);
+
+      // refresh replaces scene_synthetic_1 with scene_synthetic_2 and binds only scene_synthetic_2
+      await h.send({ messageType: "private", userId: "10023", rawMessage: "/xxz sso" });
+      await h.send({ messageType: "private", userId: "10023", rawMessage: "/xxz sso qr" });
+      await h.send({ messageType: "private", userId: "10023", rawMessage: "/xxz sso refresh" });
+      await waitFor(() => h.calls.some((c) => c.fn === "bindPhoneQr" && c.scene === "scene_synthetic_2"));
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr" && c.scene === "scene_synthetic_1").length, 0);
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr" && c.scene === "scene_synthetic_2").length, 1);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("never double-calls bindPhoneQr when manual /xxz sso bind races with auto-poller", async () => {
+    let releaseBind;
+    let bindStarted;
+    const bindStartedPromise = new Promise((r) => {
+      bindStarted = r;
+    });
+
+    const h = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async getWechatQrStatus() {
+          return { ok: true, code: "200", status: "CONFIRMED" };
+        },
+        async bindPhoneQr(attempt, qrSession) {
+          h.calls.push({ fn: "bindPhoneQr", scene: qrSession.scene });
+          bindStarted();
+          await new Promise((r) => {
+            releaseBind = r;
+          });
+          return {
+            ok: true,
+            code: "200",
+            status: "LOGIN_SUCCEEDED",
+            account: {
+              accessToken: "tok_synthetic_race_ok",
+              macKey: "key_synthetic_race_ok",
+              tenantId: attempt.tenantId || "10",
+            },
+          };
+        },
+      },
+    });
+
+    try {
+      await h.send({ messageType: "private", userId: "10024", rawMessage: "/xxz sso" });
+      await h.send({ messageType: "private", userId: "10024", rawMessage: "/xxz sso qr" });
+      await bindStartedPromise;
+
+      // Manual bind while auto-poller's bindPhoneQr is in flight
+      const rManual = await h.send({ messageType: "private", userId: "10024", rawMessage: "/xxz sso bind" });
+      assert.match(rManual[0], /正在完成微信绑定/);
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr").length, 1);
+
+      releaseBind();
+      await waitFor(() => h.allReplies.some((t) => t.includes("微信扫码绑定并登录成功")));
+      assert.equal(h.calls.filter((c) => c.fn === "bindPhoneQr").length, 1);
+      assert.ok(await h.store.getAccount("10024"));
+    } finally {
+      h.close();
+    }
+  });
+
+  it("sends 1 expiry DM on EXPIRED and stops silently after 5 consecutive transient errors", async () => {
+    const hExp = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async getWechatQrStatus() {
+          hExp.calls.push({ fn: "getWechatQrStatus" });
+          return { ok: true, code: "200", status: "EXPIRED" };
+        },
+      },
+    });
+
+    try {
+      await hExp.send({ messageType: "private", userId: "10025", rawMessage: "/xxz sso" });
+      await hExp.send({ messageType: "private", userId: "10025", rawMessage: "/xxz sso qr" });
+      await waitFor(() => hExp.allReplies.some((t) => t.includes("二维码已过期")));
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(hExp.allReplies.filter((t) => t.includes("二维码已过期")).length, 1);
+      assert.equal(hExp.calls.filter((c) => c.fn === "getWechatQrStatus").length, 1);
+
+      // /xxz sso refresh still recovers cleanly via startPhoneQr after qrSession was cleared
+      const rRef = await hExp.send({ messageType: "private", userId: "10025", rawMessage: "/xxz sso refresh" });
+      assert.match(rRef[0], /\[CQ:image,file=base64:\/\//);
+    } finally {
+      hExp.close();
+    }
+
+    // CONSUMED is terminal: stops without calling bindPhoneQr
+    const hConsumed = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async getWechatQrStatus() {
+          hConsumed.calls.push({ fn: "getWechatQrStatus" });
+          return { ok: true, code: "200", status: "CONSUMED" };
+        },
+      },
+    });
+    try {
+      await hConsumed.send({ messageType: "private", userId: "10028", rawMessage: "/xxz sso" });
+      await hConsumed.send({ messageType: "private", userId: "10028", rawMessage: "/xxz qr" });
+      await waitFor(() => hConsumed.allReplies.some((t) => t.includes("已被使用")));
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(hConsumed.calls.filter((c) => c.fn === "bindPhoneQr").length, 0);
+      assert.equal(hConsumed.allReplies.filter((t) => t.includes("已被使用")).length, 1);
+    } finally {
+      hConsumed.close();
+    }
+
+    let failCount = 0;
+    const hErr = makeHarness({
+      qrPollIntervalMs: 10,
+      client: {
+        async getWechatQrStatus() {
+          failCount += 1;
+          if (failCount <= 5) {
+            return { ok: false, code: "NETWORK_ERROR", status: "UNKNOWN", message: "boom" };
+          }
+          return { ok: true, code: "200", status: "CONFIRMED" };
+        },
+      },
+    });
+
+    try {
+      await hErr.send({ messageType: "private", userId: "10026", rawMessage: "/xxz sso" });
+      await hErr.send({ messageType: "private", userId: "10026", rawMessage: "/xxz sso qr" });
+      await waitFor(() => failCount === 5);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(failCount, 5);
+      // Silent stop: only the initial SSO + QR replies, no expiry/error DM
+      assert.equal(hErr.allReplies.length, 2);
+      assert.equal(hErr.allReplies.filter((t) => t.includes("二维码已过期")).length, 0);
+      // Manual bind still works
+      const rManual = await hErr.send({ messageType: "private", userId: "10026", rawMessage: "/xxz sso bind" });
+      assert.match(rManual[0], /微信扫码绑定并登录成功/);
+    } finally {
+      hErr.close();
+    }
+  });
+
+  it("supports short flat aliases /xxz qr, /xxz refresh, /xxz bind in DM and rejects them in group", async () => {
+    const h = makeHarness({ qrPollIntervalMs: 0 });
+    try {
+      for (const cmd of ["/xxz qr", "/xxz refresh", "/xxz bind"]) {
+        const rGrp = await h.send({
+          messageType: "group",
+          userId: "10027",
+          groupId: "20001",
+          rawMessage: `${cmd} tok_synthetic_should_not_leak`,
+        });
+        assert.match(rGrp[0], /私聊/);
+        assert.equal(rGrp[0].includes("tok_synthetic_should_not_leak"), false);
+      }
+      assert.equal(h.calls.length, 0);
+
+      await h.send({ messageType: "private", userId: "10027", rawMessage: "/xxz sso" });
+      const rQr = await h.send({ messageType: "private", userId: "10027", rawMessage: "/xxz qr" });
+      assert.match(rQr[0], /\[CQ:image,file=base64:\/\/iVBORw0KGgo=\]/);
+      const rRef = await h.send({ messageType: "private", userId: "10027", rawMessage: "/xxz refresh" });
+      assert.match(rRef[0], /\[CQ:image,file=base64:\/\/AAAA\]/);
+      const rBind = await h.send({ messageType: "private", userId: "10027", rawMessage: "/xxz bind" });
+      assert.match(rBind[0], /微信扫码绑定并登录成功/);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("supports unified 6-command surface: bare /xxz & /xxz sign, unified /xxz login, concise help, and legacy aliases", async () => {
+    const h = makeHarness({ qrPollIntervalMs: 0 });
+    try {
+      await h.store.recordCheckinAudit("2026-12-18", {
+        date: "2026-12-18",
+        qqMasked: "1***9",
+        status: "claimed",
+        credit: 10,
+      });
+
+      // Bare /xxz and /xxz sign in group return masked summary (NOT DM redirect)
+      const gBare = await h.send({ messageType: "group", userId: "10030", groupId: "20001", rawMessage: "/xxz" });
+      assert.equal(gBare[0], "REPORT 2026-12-18: 1***9=claimed");
+      const gSign = await h.send({ messageType: "group", userId: "10030", groupId: "20001", rawMessage: "/xxz sign" });
+      assert.equal(gSign[0], "REPORT 2026-12-18: 1***9=claimed");
+      const gLegacyReport = await h.send({ messageType: "group", userId: "10030", groupId: "20001", rawMessage: "/xxz report" });
+      assert.equal(gLegacyReport[0], "REPORT 2026-12-18: 1***9=claimed");
+      const gLegacyCheckin = await h.send({ messageType: "group", userId: "10030", groupId: "20001", rawMessage: "/xxz checkin" });
+      assert.equal(gLegacyCheckin[0], "REPORT 2026-12-18: 1***9=claimed");
+
+      // Concise help omits legacy clutter
+      const pHelp = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz help" });
+      assert.match(pHelp[0], /\/xxz login/);
+      assert.match(pHelp[0], /\/xxz sign/);
+      assert.match(pHelp[0], /\/xxz hangyan/);
+      for (const clutter of ["loginpwd", "clearpwd", "sso done", "checkin", "report", "/xxz sms", "/xxz status"]) {
+        assert.equal(pHelp[0].includes(clutter), false, `help should omit legacy '${clutter}'`);
+      }
+
+      // Bare /xxz login prints crisp 2-line usage
+      const lUsage = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz login" });
+      assert.match(lUsage[0], /\/xxz login </);
+      assert.match(lUsage[0], /\/xxz login sso/);
+
+      // /xxz login <id> <pwd with spaces> logs in via CAS + saves encrypted creds
+      const sid = "SYN20260030";
+      const pwd = "two  spaces pass";
+      const lPwd = await h.send({
+        messageType: "private",
+        userId: "10030",
+        rawMessage: `/xxz login ${sid} ${pwd}`,
+      });
+      assert.match(lPwd[0], /CAS 登录成功/);
+      assert.equal(lPwd[0].includes(pwd), false);
+      const saved = await h.store.getAccount("10030");
+      assert.equal(saved.casStudentId, sid);
+      assert.equal(saved.casPassword, pwd);
+
+      // /xxz sign in DM runs manual check-in; legacy /xxz status, /xxz checkin, /xxz clearpwd still work
+      const dSign = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz sign" });
+      assert.match(dSign[0], /签到成功/);
+      const dStatus = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz status" });
+      assert.match(dStatus[0], /120/);
+      const dCheckin = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz checkin" });
+      assert.match(dCheckin[0], /签到成功/);
+      const dClear = await h.send({ messageType: "private", userId: "10030", rawMessage: "/xxz clearpwd" });
+      assert.match(dClear[0], /已清除/);
+
+      // /xxz login sso + /xxz login <completion> + flat /xxz cancel
+      const lSso = await h.send({ messageType: "private", userId: "10031", rawMessage: "/xxz login sso" });
+      assert.match(lSso[0], /https:\/\/fxz\.cmfj-ai\.com\/oauth\/start\/att_1/);
+      const lCancel = await h.send({ messageType: "private", userId: "10031", rawMessage: "/xxz cancel" });
+      assert.match(lCancel[0], /已取消/);
+
+      await h.send({ messageType: "private", userId: "10031", rawMessage: "/xxz login sso" });
+      const lComp = await h.send({
+        messageType: "private",
+        userId: "10031",
+        rawMessage: "/xxz login http://127.0.0.1:18530/relay?completion=tok_synthetic_unified_comp",
+      });
+      assert.match(lComp[0], /SSO 登录成功/);
+      assert.equal(lComp[0].includes("tok_synthetic_unified_comp"), false);
+      const pollCall = h.calls.find((c) => c.fn === "pollEnterpriseSso");
+      assert.deepEqual(pollCall.opts, { completion: "tok_synthetic_unified_comp" });
+      assert.equal(JSON.stringify(h.logs).includes("tok_synthetic_unified_comp"), false);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("auto-checks-in once on first bind only, and keeps bind saved when check-in fails", async () => {
+    let shouldThrow = false;
+    const h = makeHarness({
+      qrPollIntervalMs: 0,
+      runCheckinForAccount: async ({ account, allowCasRelogin }) => {
+        h.calls.push({ fn: "runCheckinForAccount", qq: account.qq, allowCasRelogin });
+        if (shouldThrow) throw new Error("upstream boom");
+        return { qqMasked: mockMaskQq(account.qq), status: "claimed", credit: 15 };
+      },
+    });
+    try {
+      // First bind via /xxz login <id> <pwd> -> triggers check-in once with allowCasRelogin=false
+      const r1 = await h.send({
+        messageType: "private",
+        userId: "10040",
+        rawMessage: "/xxz login SYN20260040 secret1",
+      });
+      assert.match(r1[0], /今日顺手签到：已领取 \+15/);
+      const chkCalls1 = h.calls.filter((c) => c.fn === "runCheckinForAccount" && c.qq === "10040");
+      assert.equal(chkCalls1.length, 1);
+      assert.equal(chkCalls1[0].allowCasRelogin, false);
+
+      // Re-login (already existed) -> does NOT trigger auto-check-in again
+      const r2 = await h.send({
+        messageType: "private",
+        userId: "10040",
+        rawMessage: "/xxz login SYN20260040 secret1",
+      });
+      assert.equal(r2[0].includes("今日顺手签到"), false);
+      assert.equal(h.calls.filter((c) => c.fn === "runCheckinForAccount" && c.qq === "10040").length, 1);
+
+      // Check-in throws on first bind -> bind STILL saved and reply appends retry hint
+      shouldThrow = true;
+      const r3 = await h.send({
+        messageType: "private",
+        userId: "10041",
+        rawMessage: "/xxz login SYN20260041 secret2",
+      });
+      assert.match(r3[0], /CAS 登录成功/);
+      assert.match(r3[0], /今日顺手签到暂未成功/);
+      assert.match(r3[0], /\/xxz sign/);
+      assert.ok(await h.store.getAccount("10041"));
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe("runScheduledCheckin report routing (#148)", () => {
+  it("sends merged masked summary to configured groups, or per-user DM when CHECKIN_NOTIFY_GROUPS is empty", async () => {
+    const store = createMemoryStore();
+    await store.saveAccount("10050", { qq: "10050", accessToken: "tok_synthetic_a", macKey: "key_synthetic_a", autoCheckin: true });
+    await store.saveAccount("10051", { qq: "10051", accessToken: "tok_synthetic_b", macKey: "key_synthetic_b", autoCheckin: true });
+    await store.saveAccount("10052", { qq: "10052", accessToken: "tok_synthetic_c", macKey: "key_synthetic_c", autoCheckin: false });
+
+    const { logger } = createCaptureLogger();
+    const sent = [];
+    const onebot = {
+      async callApi(action, params) {
+        if (action === "send_private_msg" && params.user_id === 10050) {
+          throw new Error("dm blocked");
+        }
+        sent.push({ action, params });
+        return { ok: true };
+      },
+    };
+
+    // 1. Empty checkinNotifyGroups -> per-user DM (10050 fails safely without blocking 10051; 10052 skipped)
+    const sDm = await runScheduledCheckin({
+      config: { checkinNotifyGroups: [], checkinJitterSec: 0, commandPrefix: "/" },
+      client: {},
+      store,
+      onebot,
+      logger,
+      now: new Date("2026-12-18T00:10:00Z"),
+      runSingle: async ({ account }) => ({
+        qqMasked: mockMaskQq(account.qq),
+        status: account.qq === "10051" ? "claimed" : "already",
+        credit: account.qq === "10051" ? 10 : undefined,
+      }),
+    });
+    assert.equal(sDm.total, 2);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].action, "send_private_msg");
+    assert.equal(sent[0].params.user_id, 10051);
+    assert.match(sent[0].params.message, /每日自动签到成功（\+10）/);
+
+    // 2. Non-empty checkinNotifyGroups -> merged masked summary to group(s), no DMs
+    sent.length = 0;
+    const sGrp = await runScheduledCheckin({
+      config: { checkinNotifyGroups: ["20001"], checkinJitterSec: 0, commandPrefix: "/" },
+      client: {},
+      store,
+      onebot,
+      logger,
+      now: new Date("2026-12-18T00:10:00Z"),
+      runBatch: async () => ({
+        date: "2026-12-18",
+        total: 1,
+        claimed: 1,
+        already: 0,
+        authExpired: 0,
+        skipped: 0,
+        failed: 0,
+        entries: [{ qqMasked: "1***1", status: "claimed", credit: 10 }],
+      }),
+    });
+    assert.equal(sGrp.claimed, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].action, "send_group_msg");
+    assert.equal(sent[0].params.group_id, 20001);
+    assert.match(sent[0].params.message, /1\*\*\*1/);
+    assert.equal(sent[0].params.message.includes("10051"), false);
   });
 });

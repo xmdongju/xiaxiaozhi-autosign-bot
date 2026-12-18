@@ -1,6 +1,6 @@
 {
   "name": "xiaxiaozhi-local-proxy",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Optional standalone, single-user local OpenAI-compatible proxy for XiaXiaoZhi (local Windows 18530 backend and/or direct Hangyan gateway).",
   "type": "module",
   "license": "AGPL-3.0-only",
